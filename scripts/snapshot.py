@@ -65,7 +65,8 @@ class Db:
         return f"CAST({expr} AS CHAR)" if self.engine == "mariadb" else f"CAST({expr} AS TEXT)"
 
     def query(self, sql):
-        """Run SQL, return rows as lists of strings (NULL becomes 'null')."""
+        """Run SQL in a UTC session, return rows as lists of strings (NULL becomes 'null')."""
+        sql = ("SET time_zone = '+00:00';\n" if self.engine == "mariadb" else "SET TIME ZONE 'UTC';\n") + sql
         if self.engine == "mariadb":
             cmd = ["docker", "exec", "-i", "-e", f"MYSQL_PWD={self.password}", self.container,
                    "mariadb", f"-u{self.user}", "-B", "-N", self.database]
@@ -145,10 +146,28 @@ def main():
     sums.sort()
     write_tsv(out / "decimal_sums.tsv", ["table", "column", "sum"], sums)
 
+    # Dates and times: count and sum of microseconds since 1970-01-01 per column, read in UTC,
+    # so a shifted time zone or a truncated fraction shows up. Scales to large tables.
+    if db.engine == "mariadb":
+        kinds = "('date', 'datetime', 'timestamp')"
+        micros = lambda c: f"SUM(TIMESTAMPDIFF(MICROSECOND, '1970-01-01', {db.quote(c)}))"
+        schema = "DATABASE()"
+    else:
+        kinds = "('date', 'timestamp without time zone', 'timestamp with time zone')"
+        micros = lambda c: (f"SUM((EXTRACT(EPOCH FROM ({db.quote(c)}::timestamp - TIMESTAMP '1970-01-01')) "
+                            f"* 1000000)::numeric(30,0))")
+        schema = "'public'"
+    date_cols = db.query(f"SELECT table_name, column_name FROM information_schema.columns "
+                         f"WHERE table_schema = {schema} AND data_type IN {kinds} ORDER BY table_name, column_name;")
+    dates = union_all(db, [f"SELECT '{t.lower()}', '{c.lower()}', {db.text(f'COUNT({db.quote(c)})')}, "
+                           f"{db.text(micros(c))} FROM {db.quote(t)}" for t, c in date_cols])
+    dates.sort()
+    write_tsv(out / "date_sums.tsv", ["table", "column", "non_null", "sum_micros_since_1970_utc"], dates)
+
     summary = {
         "engine": a.engine, "database": a.database,
         "tables": len(tables), "rows": sum(int(r[1]) for r in counts),
-        "decimal_columns": len(columns),
+        "decimal_columns": len(columns), "date_columns": len(date_cols),
     }
 
     if not a.tenant_tables:
