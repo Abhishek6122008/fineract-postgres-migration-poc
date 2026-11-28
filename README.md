@@ -10,7 +10,7 @@ Discussion: the dev@fineract.apache.org thread "[Discuss] FSIP-9: Standardize on
 
 - In scope: a planned migration from MariaDB to PostgreSQL on the same Fineract release, with a reconciliation report:
   an offline copy in a maintenance window, and a CDC sync that keeps PostgreSQL up to date while Fineract still runs
-  on MariaDB, so that for large databases the window only has to cover the last changes (phase 3b, next).
+  on MariaDB, so that for large databases the window only has to cover the last changes (phase 3b).
 - Not supported: writing to both databases in parallel, upgrading Fineract in the same window.
 
 ## Phase 1: the source (MariaDB)
@@ -246,3 +246,82 @@ all succeed; Spring Batch's ids continue after the copied ones.
 **Rollback.** MariaDB is not touched after the copy: its snapshot still matches the one taken before the copy.
 Rolling back is starting Fineract on MariaDB again (52 s here, with jobs on). Anything done on PostgreSQL after
 the switch is not in MariaDB, so the go/no-go decision has to be made before users work on PostgreSQL.
+
+## Phase 3b: CDC sync while Fineract keeps running
+
+For large databases the offline copy makes the maintenance window as long as the copy. With CDC (change data
+capture) SeaTunnel copies everything once while Fineract keeps running on MariaDB, then follows MariaDB's
+binary log and applies every insert, update and delete to PostgreSQL. The window then only covers the last
+few seconds of changes. A sync that stops (on purpose or by a crash) resumes from where it was, without
+copying everything again. It uses the phase 4 checks afterwards.
+
+```sh
+docker compose up -d mariadb                 # config/mariadb/conf.d/binlog.cnf turns the binlog on (restart)
+docker compose up -d fineract-mariadb        # Fineract keeps working the whole time
+./scripts/cdc_start.sh                       # CDC account, empty target, job, engine; first copy, then the binlog
+./scripts/traffic.sh > out/traffic.log &     # optional: API traffic on MariaDB (inserts, updates, deletes)
+tools/apache-seatunnel-3.1.0/bin/seatunnel.sh -s <job id>   # pause: stop with a savepoint
+./scripts/cdc_resume.sh                      # resume after a pause or a crash
+# maintenance window:
+docker compose stop fineract-mariadb         # every instance that writes to MariaDB
+./scripts/cdc_cutover.sh                     # catch up, stop, copy the rest, sequences, report SQL
+python3 scripts/snapshot.py --engine mariadb --container poc-mariadb --database fineract_default --out out/before-cdc
+python3 scripts/snapshot.py --engine postgres --container poc-postgres --database fineract_default --out out/after-cdc
+python3 scripts/compare.py out/before-cdc out/after-cdc
+```
+
+What the run did: the sync started with Fineract running on MariaDB with its scheduled jobs on. Then
+`traffic.sh` ran 415 rounds of API calls (about one per second), each one creating a client and renaming it,
+taking a loan through apply, approve, disburse and repayment, depositing into savings, and adding two
+datatable rows and deleting one. During that, the sync was paused for a minute (savepoint) and resumed, and
+the SeaTunnel engine was killed (`kill -9`), left down for a minute, restarted and resumed.
+
+| | Result |
+|---|---|
+| First copy (275 tables, about 54,000 rows, Fineract running) | 2 min |
+| Pause with a savepoint, 1 min of traffic, resume | resumed from the savepoint, the backlog applied |
+| Engine killed, 1 min of traffic, restart, resume | resumed from the last checkpoint, nothing copied again |
+| Cutover, from stopping Fineract to a ready PostgreSQL | **11 s**: Fineract stop 3 s, catch up 1 s, savepoint 2 s, copying 4 tables again 4 s, the rest 1 s |
+| Reconciliation (`compare.py`) | everything matches: 282 tables, 73,048 rows, 373 decimal and 485 date/time columns, trial balance, 1,272 loans, 153 savings accounts |
+| Client names (1,434 clients; 1,133 renamed, 415 of them during this sync, the rest by an earlier test run before it) | same hash of id and names on both sides |
+| API comparison (`compare_api.py`, 5,662 calls) | the same 6 known differences as the offline copy (phase 4), nothing new |
+| `write_test.py`, `jobs_test.py` on the copy | pass |
+
+Compared with the offline copy: there, the window holds the whole copy (14 s for 30 MB here, hours for large
+databases). With CDC it holds the catch-up and the tables that are copied again (see 2 and 3 below), which
+don't grow with the rest of the database. Both then need the reconciliation and Fineract's start-up (1–2 min).
+
+### What we had to handle (CDC)
+
+1. **MariaDB works, though SeaTunnel doesn't list it.** The MySQL-CDC source documents MySQL 5.5–8.0; with
+   MariaDB 12.2 (binlog file and position, no GTIDs) the first copy, the binlog phase, savepoints and restores all
+   worked. It logs `Unsupported MySQL version: 12.2.2-MariaDB` and carries on. MariaDB's own GTIDs weren't tested.
+2. **MariaDB's `UUID` type again.** The CDC source has no per-table query to read `m_command.command_id` as text,
+   so `m_command` is left out of the sync and copied again at cutover (585 rows here). It gets a row per
+   command, so on a big install it makes the window longer. The real fix is in SeaTunnel's MySQL type mapping.
+3. **Tables without a primary key** can't take updates or deletes by key. Two have a unique key on both sides,
+   which the job declares (`table-names-config`). Three have no key at all (`m_trial_balance`,
+   `c_external_service_properties`, `BATCH_JOB_EXECUTION_PARAMS`) and are copied again at cutover. Primary keys
+   on those tables in Fineract would remove this step.
+4. **Large-object tables** (`oauth_access_token`, `oauth_refresh_token`, `m_creditreport`) must stay empty, as in
+   the batch copy; the cutover checks.
+5. **Checkpoints default to `/tmp`** (`/tmp/seatunnel/checkpoint_snapshot`), which a reboot clears, and then the
+   sync can't resume. `seatunnel/engine.yaml.template` keeps them in `data/seatunnel/checkpoints`.
+6. **A job restored from a checkpoint gets a new id**, so the scripts find the sync by its name
+   (`job.name = "fineract-cdc-sync"`) through the engine's REST API. `-r <id>` restores from a savepoint;
+   `--restore-with-checkpoint <id>` (on its own, not with `-r`) after a crash, with the id of the job that died,
+   which is the name of its checkpoint folder.
+7. **Knowing it has caught up**: the cutover writes a value into a heartbeat table on MariaDB (its own
+   database, `cdc_heartbeat`, not Fineract's) and waits until it arrives on PostgreSQL, then stops the job with
+   a savepoint, which writes out everything read before it.
+8. **The binlog** has to be row-based with full row images (`binlog_format=ROW`, `binlog_row_image=FULL`), which
+   `log_bin` needs a MariaDB restart to turn on. It must be kept longer than the longest pause
+   (`binlog_expire_logs_seconds`, 7 days here), and it grows fast: 138 MB in about 30 minutes of this traffic.
+9. **The CDC account** needs only `RELOAD, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT` and `SELECT` on
+   the Fineract and heartbeat databases.
+10. **No schema changes during the sync.** The job follows the tables that existed when it started. The cutover
+    stops if a datatable was added; adding columns or upgrading Fineract during the sync wasn't tested and
+    should wait until after the move.
+11. **The first copy is slower than the batch copy** (2 min against 12 s here): it reads every table in
+    chunks without locking it, while Fineract keeps writing.
+
