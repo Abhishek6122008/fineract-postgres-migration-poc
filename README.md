@@ -287,9 +287,10 @@ the SeaTunnel engine was killed (`kill -9`), left down for a minute, restarted a
 | API comparison (`compare_api.py`, 5,662 calls) | the same 6 known differences as the offline copy (phase 4), nothing new |
 | `write_test.py`, `jobs_test.py` on the copy | pass |
 
-Compared with the offline copy: there, the window holds the whole copy (14 s for 30 MB here, hours for large
-databases). With CDC it holds the catch-up and the tables that are copied again (see 2 and 3 below), which
-don't grow with the rest of the database. Both then need the reconciliation and Fineract's start-up (1–2 min).
+Compared with the offline copy on the same data (about 71,000 rows after the traffic): the offline script takes
+16 s, all of it inside the window, and that part grows with the database (hours for large ones). With CDC the
+window holds 11 s: the catch-up and the tables that are copied again (see 2 and 3 below), which don't grow
+with the rest of the database. Both then need the reconciliation and Fineract's start-up (1–2 min).
 
 ### What we had to handle (CDC)
 
