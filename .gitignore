@@ -3,4 +3,5 @@ data/
 out/
 .env
 tools/
-seatunnel/full-copy.conf
+# generated SeaTunnel jobs (they contain the passwords from .env)
+seatunnel/*.conf
