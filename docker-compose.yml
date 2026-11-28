@@ -1,0 +1,78 @@
+# Fineract MariaDB -> PostgreSQL migration POC.
+# The source side (MariaDB + Fineract) runs the official Apache Fineract release jar.
+# Data directories live under ./data so they stay out of Docker's own storage.
+
+x-fineract: &fineract
+  image: azul/zulu-openjdk-alpine:25-jre-headless
+  user: "1000:1000"
+  tmpfs:
+    - /tmp:rw,nosuid,size=256m
+  command: ["java", "-Dloader.path=/app/plugins", "-jar", "/app/fineract-provider.jar"]
+  healthcheck:
+    test: ["CMD", "nc", "-z", "localhost", "8443"]
+    interval: 10s
+    timeout: 2s
+    retries: 60
+
+x-fineract-env: &fineract-env
+  FINERACT_NODE_ID: "1"
+  FINERACT_SERVER_SSL_ENABLED: "true"
+  FINERACT_INSECURE_HTTP_CLIENT: "true"
+  FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER: /tmp
+  FINERACT_DEFAULT_TENANTDB_IDENTIFIER: default
+  FINERACT_DEFAULT_TENANTDB_NAME: fineract_default
+  FINERACT_DEFAULT_TENANTDB_DESCRIPTION: Default Demo Tenant
+  FINERACT_DEFAULT_TENANTDB_TIMEZONE: Asia/Kolkata
+  FINERACT_DEFAULT_MASTER_PASSWORD: ${FINERACT_DEFAULT_MASTER_PASSWORD}
+  FINERACT_MANAGEMENT_ENDPOINT_WEB_EXPOSURE_INCLUDE: health,info
+  # The integration tests used for seeding need the endpoints of the "test" profile.
+  SPRING_PROFILES_ACTIVE: test
+  JAVA_TOOL_OPTIONS: >-
+    -Xmx1536m -XX:+UseContainerSupport -Duser.timezone=UTC -Dfile.encoding=UTF-8
+    --add-exports=java.naming/com.sun.jndi.ldap=ALL-UNNAMED
+    --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED
+    --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.security=ALL-UNNAMED
+    --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.management/javax.management=ALL-UNNAMED
+    --add-opens=java.naming/javax.naming=ALL-UNNAMED
+
+services:
+  mariadb:
+    image: mariadb:12.2
+    container_name: poc-mariadb
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD}
+    volumes:
+      - ./config/mariadb/conf.d/server_collation.cnf:/etc/mysql/conf.d/server_collation.cnf:ro
+      - ./config/mariadb/conf.d/mariadb_compat.cnf:/etc/mysql/conf.d/mariadb_compat.cnf:ro
+      - ./config/mariadb/initdb:/docker-entrypoint-initdb.d:ro
+      - ./data/mariadb:/var/lib/mysql
+    ports:
+      - "127.0.0.1:3306:3306"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--su-mysql", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  fineract-mariadb:
+    <<: *fineract
+    container_name: poc-fineract-mariadb
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    volumes:
+      - ./downloads/fineract-provider-${FINERACT_VERSION}.jar:/app/fineract-provider.jar:ro
+      # MariaDB's JDBC driver is LGPL, so Apache Fineract can't ship it; we add it ourselves.
+      - ./downloads/mariadb-java-client-${MARIADB_DRIVER_VERSION}.jar:/app/plugins/mariadb-java-client.jar:ro
+    environment:
+      <<: *fineract-env
+      FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: org.mariadb.jdbc.Driver
+      FINERACT_HIKARI_JDBC_URL: jdbc:mariadb://mariadb:3306/fineract_tenants
+      FINERACT_HIKARI_USERNAME: root
+      FINERACT_HIKARI_PASSWORD: ${MARIADB_ROOT_PASSWORD}
+      FINERACT_DEFAULT_TENANTDB_HOSTNAME: mariadb
+      FINERACT_DEFAULT_TENANTDB_PORT: "3306"
+      FINERACT_DEFAULT_TENANTDB_UID: root
+      FINERACT_DEFAULT_TENANTDB_PWD: ${MARIADB_ROOT_PASSWORD}
+    ports:
+      - "127.0.0.1:8443:8443"
