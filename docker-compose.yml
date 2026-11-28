@@ -44,6 +44,8 @@ services:
     volumes:
       - ./config/mariadb/conf.d/server_collation.cnf:/etc/mysql/conf.d/server_collation.cnf:ro
       - ./config/mariadb/conf.d/mariadb_compat.cnf:/etc/mysql/conf.d/mariadb_compat.cnf:ro
+      # Phase 3b (CDC): binary log on, row-based.
+      - ./config/mariadb/conf.d/binlog.cnf:/etc/mysql/conf.d/binlog.cnf:ro
       - ./config/mariadb/initdb:/docker-entrypoint-initdb.d:ro
       - ./data/mariadb:/var/lib/mysql
     ports:
