@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+"""Generate the SeaTunnel batch job that copies every Fineract table from MariaDB to PostgreSQL.
+
+Tables that must not be copied:
+  databasechangelog, databasechangeloglock   Liquibase history; the target has its own
+                                             (dialect-specific changesets differ).
+  batch_*_seq                                MariaDB-only tables that emulate Spring Batch
+                                             sequences; PostgreSQL has real sequences, set afterwards.
+"""
+
+import argparse
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SKIP = {"databasechangelog", "databasechangeloglock",
+        "batch_job_seq", "batch_job_execution_seq", "batch_step_execution_seq"}
+
+
+def env():
+    vals = {}
+    for line in (ROOT / ".env").read_text().splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, _, v = line.partition("=")
+            vals[k.strip()] = v.strip()
+    return vals
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--database", default="fineract_default")
+    p.add_argument("--out", default="seatunnel/full-copy.conf")
+    p.add_argument("--parallelism", type=int, default=2)
+    a = p.parse_args()
+    e = env()
+
+    tables = subprocess.run(
+        ["docker", "exec", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb", "mariadb", "-uroot",
+         "-N", "-B", a.database, "-e",
+         "SELECT table_name FROM information_schema.tables "
+         "WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name"],
+        capture_output=True, text=True, check=True).stdout.split()
+    candidates = [t for t in tables if t.lower() not in SKIP]
+
+    # Empty source tables need no copy (the target was emptied before), which also keeps out the
+    # tables SeaTunnel can't write: the PostgreSQL schema stores oauth tokens and credit reports as
+    # large objects (oid), a type SeaTunnel's PostgreSQL catalog doesn't support.
+    exists = " UNION ALL ".join(f"SELECT '{t}', EXISTS(SELECT 1 FROM `{t}`)" for t in candidates)
+    non_empty = {
+        line.split("\t")[0] for line in subprocess.run(
+            ["docker", "exec", "-i", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb", "mariadb",
+             "-uroot", "-N", "-B", a.database], input=exists + ";", capture_output=True, text=True,
+            check=True).stdout.splitlines() if line.endswith("\t1")}
+    copied = [t for t in candidates if t in non_empty]
+    oid_tables = set(subprocess.run(
+        ["docker", "exec", "-e", f"PGPASSWORD={e['POSTGRES_PASSWORD']}", "poc-postgres", "psql", "-U", "postgres",
+         "-d", a.database, "-Atc",
+         "SELECT DISTINCT table_name FROM information_schema.columns WHERE table_schema = 'public' AND data_type = 'oid'"],
+        capture_output=True, text=True, check=True).stdout.split())
+    blocked = sorted(t for t in copied if t.lower() in oid_tables)
+    if blocked:
+        raise SystemExit(f"these tables have data but large-object (oid) columns on PostgreSQL, "
+                         f"copy them separately: {blocked}")
+
+    # MariaDB's native UUID type (m_command.command_id) is unknown to SeaTunnel's MySQL catalog,
+    # so such tables are read with a query that returns the UUID as text; PostgreSQL casts it back
+    # into its uuid column (stringtype=unspecified on the sink).
+    cols = subprocess.run(
+        ["docker", "exec", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb", "mariadb", "-uroot",
+         "-N", "-B", a.database, "-e",
+         "SELECT table_name, column_name, data_type FROM information_schema.columns "
+         "WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position"],
+        capture_output=True, text=True, check=True).stdout.splitlines()
+    by_table = {}
+    for line in cols:
+        t, c, dt = line.split("\t")
+        by_table.setdefault(t, []).append((c, dt))
+
+    def entry(t):
+        columns = by_table[t]
+        if not any(dt == "uuid" for _, dt in columns):
+            return f'      {{ table_path = "{a.database}.{t}" }}'
+        select = ", ".join(f"CAST(`{c}` AS CHAR(36)) AS `{c}`" if dt == "uuid" else f"`{c}`" for c, dt in columns)
+        return f'      {{ table_path = "{a.database}.{t}", query = "SELECT {select} FROM `{t}`" }}'
+
+    table_list = ",\n".join(entry(t) for t in copied)
+
+    conf = f"""# Generated by scripts/gen_seatunnel_job.py: copies the {len(copied)} non-empty of {len(tables)} tables.
+env {{
+  parallelism = {a.parallelism}
+  job.mode = "BATCH"
+}}
+
+source {{
+  Jdbc {{
+    plugin_output = "mariadb"
+    # SeaTunnel's JDBC connector has no MariaDB dialect. Its MySQL dialect needs MySQL Connector/J
+    # (it uses com.mysql.cj classes and a streaming fetch size the MariaDB driver rejects).
+    url = "jdbc:mysql://localhost:3306/{a.database}"
+    driver = "com.mysql.cj.jdbc.Driver"
+    username = "root"
+    password = "{e['MARIADB_ROOT_PASSWORD']}"
+    table_list = [
+{table_list}
+    ]
+  }}
+}}
+
+# Spring Batch creates its tables unquoted: upper case on MariaDB (BATCH_JOB_INSTANCE.JOB_INSTANCE_ID),
+# folded to lower case on PostgreSQL. Lower-case only those; user datatables keep their exact names,
+# because Fineract quotes datatable names on PostgreSQL.
+transform {{
+  TableRename {{
+    plugin_input = "mariadb"
+    plugin_output = "batch_tables_renamed"
+    table_match_regex = "{a.database}\\\\.BATCH_.*"
+    convert_case = "LOWER"
+  }}
+  FieldRename {{
+    plugin_input = "batch_tables_renamed"
+    plugin_output = "renamed"
+    table_match_regex = "{a.database}\\\\.batch_.*"
+    convert_case = "LOWER"
+  }}
+}}
+
+sink {{
+  Jdbc {{
+    plugin_input = "renamed"
+    # stringtype=unspecified lets PostgreSQL cast text values into json/jsonb and other typed columns.
+    # session_replication_role=replica skips foreign-key triggers while tables load in any order
+    # (needs a superuser, or rds_superuser on Amazon RDS).
+    url = "jdbc:postgresql://localhost:5432/{a.database}?stringtype=unspecified&options=-c%20session_replication_role%3Dreplica"
+    driver = "org.postgresql.Driver"
+    username = "postgres"
+    password = "{e['POSTGRES_PASSWORD']}"
+    generate_sink_sql = true
+    database = "{a.database}"
+    table = "public.${{table_name}}"
+    # Liquibase already created the Fineract tables; only user-created datatables are new.
+    schema_save_mode = "CREATE_SCHEMA_WHEN_NOT_EXIST"
+    # The target is emptied by sql/prepare_target.sql first.
+    data_save_mode = "APPEND_DATA"
+    enable_upsert = false
+    batch_size = 5000
+  }}
+}}
+"""
+    out = ROOT / a.out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(conf)
+    print(f"wrote {out.relative_to(ROOT)}: {len(copied)} tables to copy, {len(candidates) - len(copied)} empty, "
+          f"never copied: {sorted(t for t in tables if t.lower() in SKIP)}")
+
+
+if __name__ == "__main__":
+    main()
