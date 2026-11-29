@@ -46,3 +46,35 @@ Uses the official Apache Fineract 1.16.1 binary release, not a build from source
 
    It records the exact row count of every table, the sum of every DECIMAL column, the trial balance
    (journal entries per GL account and side), and the balances of every loan and savings account.
+
+## Phase 2: the target (PostgreSQL)
+
+`docker compose up -d postgres`, then `docker compose up fineract-postgres-schema`.
+
+PostgreSQL 18.3 (the version Fineract 1.16.1's own Docker setup uses). Fineract connects as a
+non-superuser `fineract` account, as it would on a managed database. The schema is created with
+Fineract's documented `liquibase-only` Spring profile: it runs every Liquibase changeset for the tenant
+store and the tenant database, then exits without starting the application or any job (about 30 seconds).
+So the empty target has exactly the tables and reference data a PostgreSQL install of the same release has.
+
+Take a snapshot of the fresh target and keep a dump of it (the pgloader run in phase 3 starts from the same state):
+
+```sh
+python3 scripts/snapshot.py --engine postgres --container poc-postgres --database fineract_default --out out/target-fresh
+mkdir -p out/fresh-pg-dump
+docker exec poc-postgres pg_dump -U postgres -Fc fineract_default > out/fresh-pg-dump/fineract_default.dump
+./scripts/save_report_sql.sh   # PostgreSQL SQL of the seeded reports, put back after each copy
+```
+
+What differs between the MariaDB source and the fresh PostgreSQL target (same release):
+
+| | MariaDB (seeded) | PostgreSQL (fresh) |
+|---|---|---|
+| Tables | 287 | 280 |
+| `DATABASECHANGELOG` rows | 2,051 | 2,065 (dialect-specific changesets) |
+| Spring Batch id generators | 3 tables (`batch_*_seq`) | real sequences |
+| User-created datatables | 4 (2 with uppercase letters in the name) | none yet |
+| Sequences | n/a | 253, all need to be moved past the copied ids |
+
+So the copy must: skip `DATABASECHANGELOG*`, not copy the `batch_*_seq` tables but set the matching
+PostgreSQL sequences from them, create the user datatables (keeping their exact names), and reset every sequence.
