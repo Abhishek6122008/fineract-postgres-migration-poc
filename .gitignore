@@ -2,3 +2,5 @@ downloads/
 data/
 out/
 .env
+tools/
+seatunnel/full-copy.conf
