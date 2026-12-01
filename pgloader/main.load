@@ -1,0 +1,14 @@
+-- pgloader run 1 of 2: every table except Liquibase's history and Spring Batch's tables.
+-- Quoted identifiers keep mixed-case names (stretchy_parameter columns, user datatables).
+LOAD DATABASE
+     FROM mysql://root:mariadb-poc@poc-mariadb:3306/fineract_default
+     INTO postgresql://postgres:postgres-poc@poc-postgres:5432/fineract_pgl
+
+ WITH data only, create no tables, create no indexes, no foreign keys, reset no sequences,
+      quote identifiers, disable triggers, workers = 2, concurrency = 1, batch rows = 5000
+
+ SET PostgreSQL PARAMETERS timezone = 'UTC'
+
+ EXCLUDING TABLE NAMES MATCHING ~/^DATABASECHANGELOG/, ~/^BATCH_/
+
+ ALTER SCHEMA 'fineract_default' RENAME TO 'public' ;

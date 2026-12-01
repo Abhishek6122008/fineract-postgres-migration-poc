@@ -1,0 +1,14 @@
+-- pgloader run 2 of 2: Spring Batch's tables (upper case on MariaDB, lower case on PostgreSQL) and
+-- batch_custom_job_parameters, which run 1's exclusion also matches: pgloader matches names case-insensitively.
+LOAD DATABASE
+     FROM mysql://root:mariadb-poc@poc-mariadb:3306/fineract_default
+     INTO postgresql://postgres:postgres-poc@poc-postgres:5432/fineract_pgl
+
+ WITH data only, create no tables, create no indexes, no foreign keys, reset no sequences,
+      downcase identifiers, disable triggers, workers = 2, concurrency = 1
+
+ SET PostgreSQL PARAMETERS timezone = 'UTC'
+
+ INCLUDING ONLY TABLE NAMES MATCHING ~/^BATCH_(JOB_INSTANCE|JOB_EXECUTION|JOB_EXECUTION_PARAMS|JOB_EXECUTION_CONTEXT|STEP_EXECUTION|STEP_EXECUTION_CONTEXT|CUSTOM_JOB_PARAMETERS)$/
+
+ ALTER SCHEMA 'fineract_default' RENAME TO 'public' ;
