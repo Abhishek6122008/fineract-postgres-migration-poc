@@ -8,8 +8,10 @@ Discussion: the dev@fineract.apache.org thread "[Discuss] FSIP-9: Standardize on
 
 ## Scope
 
-- In scope: a planned, offline migration from MariaDB to PostgreSQL on the same Fineract release, with a reconciliation report.
-- Not supported: zero downtime / CDC, running both databases in parallel with switch-over, upgrading Fineract in the same window.
+- In scope: a planned migration from MariaDB to PostgreSQL on the same Fineract release, with a reconciliation report:
+  an offline copy in a maintenance window, and a CDC sync that keeps PostgreSQL up to date while Fineract still runs
+  on MariaDB, so that for large databases the window only has to cover the last changes (phase 3b, next).
+- Not supported: writing to both databases in parallel, upgrading Fineract in the same window.
 
 ## Phase 1: the source (MariaDB)
 
@@ -81,7 +83,7 @@ PostgreSQL sequences from them, create the user datatables (keeping their exact 
 
 ## Phase 3: the copy
 
-Set up SeaTunnel once. Its MySQL connectors need
+Set up SeaTunnel once. It runs on Java 17 or 21 (see item 10 below). Its MySQL connectors need
 MySQL Connector/J (GPL, so users download it themselves); `connector-cdc-mysql` is for phase 3b.
 
 ```sh
@@ -150,3 +152,97 @@ savings account (153) balance.
    `session_replication_role=replica` (a superuser or `rds_superuser`).
 9. **Time zones**: SeaTunnel runs with `-Duser.timezone=UTC` and PostgreSQL in UTC; every date and
    timestamp matched to the microsecond, including `DATETIME` → `timestamp with time zone` columns.
+10. **SeaTunnel 3.1.0 needs Java 17 or 21.** On Java 23 and later its engine fails with
+    `getSubject is not supported`, and `bin/seatunnel.sh` runs the first `java` on `PATH` (not `JAVA_HOME`).
+    The script takes `SEATUNNEL_JAVA_HOME` from `.env` and stops early on a newer Java.
+
+## Phase 4: Fineract on the copy
+
+Both instances run with scheduled jobs off while they are compared, so neither side changes:
+
+```sh
+MARIADB_JOBS=false docker compose up -d fineract-mariadb fineract-postgres   # :8443 MariaDB, :8444 the copy
+python3 -I scripts/compare_api.py --fresh https://localhost:8445            # same questions to both, diff the JSON
+python3 -I scripts/write_test.py                                            # new work on the copy
+POSTGRES_JOBS=true docker compose up -d fineract-postgres && python3 -I scripts/jobs_test.py
+```
+
+`--fresh` is optional: a third Fineract on a fresh PostgreSQL install of the same release (the phase 2 dump,
+no copied data). A call that fails on the copy is tried there too, to tell copy problems from PostgreSQL ones:
+
+```sh
+docker exec poc-postgres psql -U postgres -c "CREATE DATABASE fineract_fresh OWNER fineract" \
+  -c "CREATE DATABASE fineract_tenants_fresh OWNER fineract"
+docker exec -i poc-postgres pg_restore -U fineract -d fineract_fresh --no-owner < out/fresh-pg-dump/fineract_default.dump
+docker compose run -d --name poc-fineract-fresh -p 127.0.0.1:8445:8443 \
+  -e FINERACT_HIKARI_JDBC_URL=jdbc:postgresql://postgres:5432/fineract_tenants_fresh \
+  -e FINERACT_DEFAULT_TENANTDB_NAME=fineract_fresh fineract-postgres
+```
+
+**Start-up.** Fineract 1.16.1 starts on the copy in 1 to 2 minutes, like on MariaDB. Liquibase has nothing to
+do: the copy keeps the target's own `DATABASECHANGELOG` (2,065 rows before and after).
+
+**Same answers.** `compare_api.py` makes 1,126 read-only calls on each side, with every id taken from the
+MariaDB source: reference data, every client, group and center, every loan with its schedule and
+transactions, every savings, deposit and share account, all journal entries, the datatable rows, and every
+seeded report.
+
+| | Calls | Result |
+|---|---|---|
+| Reference data | 85 | 77 same, 6 same items in another order, 1 differs (datatable dropdown, below), 1 same error (`/jobs` with jobs off) |
+| Lists | 8 | 7 same, 1 differs (loan list total, below) |
+| Clients | 600 | 597 same, 3 same items in another order |
+| Groups and centers | 42 | 41 same, 1 same items in another order |
+| Loans (with schedule, transactions, charges) | 138 | 125 same, 13 same items in another order (charges) |
+| Savings, fixed and recurring deposits | 153 | all same |
+| Share accounts | 11 | all same |
+| Datatable rows | 2 | all same |
+| Reports | 87 | 3 same, 44 same rows (see below), 4 differ, 24 fail on PostgreSQL, 12 fail on both |
+
+Lists in another order come from queries without `ORDER BY`; the items are the same.
+
+What differs, and why:
+
+1. **A datatable dropdown lost its choices (caused by the data).** Its column points at the code
+   `TST_TST_TST`, but the code is stored as `tst_tst_tst`. MariaDB's default collation compares text without
+   case, so the link worked there by accident; PostgreSQL compares exactly, so the dropdown offers no choices
+   (writing a value still works). This is the one difference that comes from the data itself. A query on
+   MariaDB finds such links before the move (code columns whose code only matches when case is ignored).
+2. **Loan list total**: `/loans` reports `totalFilteredRecords` 0 on MariaDB and 138 on PostgreSQL. Fineract counts
+   rows with `SQL_CALC_FOUND_ROWS`/`FOUND_ROWS()` on MySQL and MariaDB only; PostgreSQL gets the right number.
+3. **Reports: 24 fail on PostgreSQL, and fail the same way on a fresh PostgreSQL install**, so not because of the copy
+   (`out/api-compare/reports-failing-on-postgresql.txt`):
+   - 22 loan reports with a currency filter: Fineract 1.16 binds the "all currencies" value `-1` as a number and
+     PostgreSQL won't compare it with the text column `currency_code` (`character varying = bigint`; MariaDB
+     converts silently). A real currency code such as `USD` is rejected by the number check on both databases.
+   - Happy Birthday (`function pg_catalog.extract(unknown, integer) does not exist`) and TxnRunningBalances
+     (`DATE $1`, not valid with a bound parameter).
+4. **Reports: 4 give different results.** ClientTrendsByWeek and LoanTrendsByWeek (week numbers one apart:
+   MySQL's `WEEK()` and PostgreSQL's ISO weeks), Dormant Prospects (the PostgreSQL SQL uses
+   `DATE_PART('MONTH', AGE(...))`, which is only the months part, 0 to 11; MySQL's `TIMESTAMPDIFF(MONTH, ...)` counts
+   all months: 149 rows instead of 151), and GeneralLedgerReport Table (the PostgreSQL version has no
+   `account_name` column). 44 more return the same rows, but with lower-case column names (PostgreSQL folds
+   unquoted aliases) and PostgreSQL type names.
+5. **The 12 failing on both** are the 3 Email reports (no runner for that type) and 9 that fail on MariaDB too
+   with the placeholder parameters the script passes; not looked into further.
+
+**Behaviour users will notice** (the same on any PostgreSQL install, because PostgreSQL compares text exactly):
+
+| | MariaDB | PostgreSQL |
+|---|---|---|
+| Log in as `MIFOS` (user is `mifos`) | 200 | 401 |
+| Tenant header `DEFAULT` (tenant is `default`) | 200 | 400 |
+| Client search `aziel` (client is `Aziel`) | 2 found | 0 found |
+
+**New work on the copy** (`write_test.py`): create a client; take a loan through apply, approve, disburse
+and a repayment; deposit into savings; add a row to a copied datatable; create a new datatable, add a row,
+delete both. All work, the new ids follow the copied ones (the sequences were moved correctly), and the new
+journal entries balance. (The seeded source is itself 4.22 out of balance on a few EUR loan transactions;
+the copy has exactly the same.)
+
+**Scheduled jobs** (`jobs_test.py`): Update Loan Arrears Ageing, Update Trial Balance Details and Loan COB
+all succeed; Spring Batch's ids continue after the copied ones.
+
+**Rollback.** MariaDB is not touched after the copy: its snapshot still matches the one taken before the copy.
+Rolling back is starting Fineract on MariaDB again (52 s here, with jobs on). Anything done on PostgreSQL after
+the switch is not in MariaDB, so the go/no-go decision has to be made before users work on PostgreSQL.

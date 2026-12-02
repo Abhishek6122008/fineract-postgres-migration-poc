@@ -74,6 +74,9 @@ services:
       FINERACT_DEFAULT_TENANTDB_PORT: "3306"
       FINERACT_DEFAULT_TENANTDB_UID: root
       FINERACT_DEFAULT_TENANTDB_PWD: ${MARIADB_ROOT_PASSWORD}
+      # MARIADB_JOBS=false keeps scheduled jobs off, so both sides stay still while they are compared.
+      FINERACT_MODE_BATCH_MANAGER_ENABLED: ${MARIADB_JOBS:-true}
+      FINERACT_MODE_BATCH_WORKER_ENABLED: ${MARIADB_JOBS:-true}
     ports:
       - "127.0.0.1:8443:8443"
 
@@ -135,7 +138,7 @@ services:
     environment:
       <<: *fineract-postgres-env
       SPRING_PROFILES_ACTIVE: test
-      FINERACT_MODE_BATCH_MANAGER_ENABLED: "false"
-      FINERACT_MODE_BATCH_WORKER_ENABLED: "false"
+      FINERACT_MODE_BATCH_MANAGER_ENABLED: ${POSTGRES_JOBS:-false}
+      FINERACT_MODE_BATCH_WORKER_ENABLED: ${POSTGRES_JOBS:-false}
     ports:
       - "127.0.0.1:8444:8443"
