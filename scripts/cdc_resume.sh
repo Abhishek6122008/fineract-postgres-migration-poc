@@ -30,9 +30,12 @@ if [ -n "$(cdc_running_job)" ]; then
   echo "The CDC sync is already running (job $(cdc_running_job))."
   exit 0
 fi
-# Checkpoints are kept in one folder per job id; the newest folder belongs to the last job.
-last=$(ls -t data/seatunnel/checkpoints 2>/dev/null | head -1)
-[ -n "$last" ] || { echo "No checkpoint to resume from: start with scripts/cdc_start.sh." >&2; exit 1; }
+# The last job's id is kept by cdc_start.sh and by every resume; its checkpoints are in a folder of that name.
+last=$(cat "$CDC_JOB_FILE" 2>/dev/null || true)
+if [ -z "$last" ] || [ ! -d "data/seatunnel/checkpoints/$last" ]; then
+  echo "No checkpoint of the last CDC job (${last:-unknown}, from $CDC_JOB_FILE): start with scripts/cdc_start.sh." >&2
+  exit 1
+fi
 if [ "$(job_status "$last")" = SAVEPOINT_DONE ]; then
   how="from the savepoint of job $last"; args=(-r "$last")
 else
@@ -47,4 +50,5 @@ t=$(date +%s); step "resume the CDC job"
 for _ in $(seq 30); do [ -n "$(cdc_running_job)" ] && break; sleep 2; done
 took "$t"
 [ -n "$(cdc_running_job)" ] || { echo "FAILED: the job didn't start, see $SEATUNNEL_HOME/logs/" >&2; exit 1; }
+cdc_running_job > "$CDC_JOB_FILE"
 echo "job $(cdc_running_job) running"

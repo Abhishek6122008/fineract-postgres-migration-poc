@@ -17,11 +17,15 @@
 # under the License.
 #
 # Phase 3 comparison: the same copy with pgloader, into a second database (fineract_pgl) restored
-# from the dump of the fresh, Liquibase-created PostgreSQL schema.
+# from the dump of the fresh, Liquibase-created PostgreSQL schema. Run scripts/copy_with_seatunnel.sh first:
+# it writes out/datatables.sql, which this uses too.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 set -a; . ./.env; set +a
 DB=fineract_pgl
+# pgloader 3.6.10, pinned (the image's "latest" tag moves).
+PGLOADER_IMAGE=ghcr.io/dimitri/pgloader@sha256:a1d4a78e78a64e46cd3fc7dfc57d24eb91ffb1a5520f2b1f55631815e3658d6e
+[ -s out/datatables.sql ] || { echo "Run scripts/copy_with_seatunnel.sh first (it writes out/datatables.sql)." >&2; exit 1; }
 pgx() { docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" -e "PGOPTIONS=-c client_min_messages=warning" poc-postgres "$@"; }
 step() { printf '%-42s' "$1"; }
 took() { echo "$(( $(date +%s) - $1 ))s"; }
@@ -35,10 +39,18 @@ t=$(date +%s); step "1. empty it, create user datatables"
 pgx psql -U postgres -d "$DB" -X -q -v ON_ERROR_STOP=1 < sql/prepare_target.sql
 pgx psql -U fineract -d "$DB" -X -q -v ON_ERROR_STOP=1 < out/datatables.sql
 took "$t"
+# The .load files hold placeholder passwords; the real ones from .env go into a copy under out/ (git-ignored).
+urlenc() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
+mkdir -p out/pgloader
+for f in main batch; do
+  sed -e "s|mysql://root:mariadb-poc@|mysql://root:$(urlenc "$MARIADB_ROOT_PASSWORD")@|" \
+      -e "s|postgresql://postgres:postgres-poc@|postgresql://postgres:$(urlenc "$POSTGRES_PASSWORD")@|" \
+      "pgloader/$f.load" > "out/pgloader/$f.load"
+done
 for f in main batch; do
   t=$(date +%s); step "2. pgloader ($f.load)"
-  docker run --rm --network fineract-pg-migration-poc_default -v "$PWD/pgloader:/conf:ro" \
-    ghcr.io/dimitri/pgloader:latest pgloader "/conf/$f.load" > "out/pgloader-$f.log" 2>&1 || { echo "FAILED, see out/pgloader-$f.log"; exit 1; }
+  docker run --rm --network fineract-pg-migration-poc_default -v "$PWD/out/pgloader:/conf:ro" "$PGLOADER_IMAGE" \
+    pgloader "/conf/$f.load" > "out/pgloader-$f.log" 2>&1 || { echo "FAILED, see out/pgloader-$f.log"; exit 1; }
   took "$t"
   grep "Total import time" "out/pgloader-$f.log" | sed 's/^ */     /'
 done

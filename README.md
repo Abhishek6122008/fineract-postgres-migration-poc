@@ -11,7 +11,30 @@ Discussion: the dev@fineract.apache.org thread "[Discuss] FSIP-9: Standardize on
 - In scope: a planned migration from MariaDB to PostgreSQL on the same Fineract release, with a reconciliation report:
   an offline copy in a maintenance window, and a CDC sync that keeps PostgreSQL up to date while Fineract still runs
   on MariaDB, so that for large databases the window only has to cover the last changes (phase 3b).
-- Not supported: writing to both databases in parallel, upgrading Fineract in the same window.
+- Not supported: zero-downtime migration (writing to both databases, or a parallel run with a switch-over, as a
+  bank open 24x365 would need), and upgrading Fineract in the same window.
+- One tenant: the scripts copy one tenant database (`DB`, default `fineract_default`) and the tenant store's
+  settings. For several tenants, create each tenant's PostgreSQL database and connection row, then run the copy
+  per tenant database (`DB=<schema_name> ./scripts/copy_with_seatunnel.sh`); that loop, and setting the
+  encrypted connection passwords, are not scripted.
+- Each step is a script that exits 0 or 1, so a scheduler (cron, Airflow) can run and track the steps; no
+  scheduler is provided.
+- All results below are for **Fineract 1.16.1** on a small seeded database (about 30 MB). Other releases have
+  other schemas and fixes (see phase 4, reports): measure again for the release being moved.
+- The compose file is a test harness, not a production setup: Fineract connects to MariaDB as `root` and runs
+  with the `test` Spring profile on both sides (the seeding needs it). Don't copy these settings.
+
+## Precautions
+
+Agreed on the dev@ thread; the scripts enforce what they can, the rest is the bank's process.
+
+- Rehearse the whole move on a recent copy of production first (the dry run), timed, and keep its
+  reconciliation report: it tells how long the window must be and what needs fixing by hand.
+- Take a backup of MariaDB just before the window and check that it restores.
+- Stop every Fineract instance and batch worker that uses MariaDB (the copy scripts stop if another session
+  is still connected), then record the source numbers (the "before" snapshot), then copy.
+- Keep scheduled jobs, webhooks and external events off on the copy while it is checked (phase 4).
+- Make the go/no-go decision before users work on PostgreSQL (see "Rollback" in phase 4).
 
 ## Phase 1: the source (MariaDB)
 
@@ -37,17 +60,30 @@ Uses the official Apache Fineract 1.16.1 binary release, not a build from source
 3. Seed data by running integration tests from the Fineract `1.16.1` tag against it
    (they already run on MariaDB in Fineract's CI): clients, groups, centers, charges, loans
    (including reschedules and chargebacks), accounting, provisioning, savings, fixed and recurring deposits,
-   shares, account transfers and user-created datatables.
-
-4. Take the "before" snapshot:
+   shares, account transfers and user-created datatables. The tests talk to `https://localhost:8443` by default
+   (`BACKEND_*` variables change that). Compiling them needs a lot of memory, so it runs on its own first:
 
    ```sh
-   python3 scripts/snapshot.py --engine mariadb --container poc-mariadb --database fineract_default --out out/before
-   python3 scripts/snapshot.py --engine mariadb --container poc-mariadb --database fineract_tenants --out out/before-tenants --tenant-tables
+   git clone --branch 1.16.1 --depth 1 https://github.com/apache/fineract.git && cd fineract
+   ./gradlew -Dorg.gradle.jvmargs=-Xmx9g :integration-tests:compileTestJava   # about 4 minutes
+   ./gradlew :integration-tests:test -x rat --continue \
+     --tests '*.AccountingScenarioIntegrationTest' --tests '*.AccountTransferTest' --tests '*.CenterIntegrationTest' \
+     --tests '*.ChargesTest' --tests '*.ClientTest' --tests '*.ClientLoanIntegrationTest' --tests '*.ClientChargesTest' \
+     --tests '*.ProvisioningIntegrationTest' --tests '*.ShareAccountIntegrationTests' --tests '*.DatatableIntegrationTest' \
+     --tests '*.FixedDepositTest' --tests '*.FlexibleSavingsInterestPostingIntegrationTest' \
+     --tests '*.GroupSavingsIntegrationTest' --tests '*.GroupTest' --tests '*.LoanProductTest*' \
+     --tests '*.LoanRescheduleRequestTest' --tests '*.LoanTransactionChargebackTest*' \
+     --tests '*.LoanTransactionReverseReplayTest' --tests '*.RecurringDepositTest' --tests '*.SavingsAccountsTest' \
+     --tests '*.SavingsAccountTransactionDatatableIntegrationTest' --tests '*.SavingsAccountTransactionTest' \
+     --tests '*.SavingsInterestPostingIntegrationTest' --tests '*.ShareProductDatatableIntegrationTest' \
+     --tests '*.TaxesTest' --tests '*.LoanApplicationRejectionForLoanProductWithPeriodicAccrualAccountingTest'
    ```
 
-   It records the exact row count of every table, the sum of every DECIMAL column, the trial balance
-   (journal entries per GL account and side), and the balances of every loan and savings account.
+   This ran 32 test classes (335 tests, 16 minutes). The tests make up random names and amounts, so another
+   run gives other data, and the ids that `write_test.py` and `compare_api.py` use by default
+   (`--product 77 --savings 6`, datatable `m_loan_YGBJQ`, `asOn=2026-11-27`) belong to this run: pass your own.
+
+The snapshot that the copy is compared with is taken in phase 3, after every Fineract instance is stopped.
 
 ## Phase 2: the target (PostgreSQL)
 
@@ -68,7 +104,8 @@ docker exec poc-postgres pg_dump -U postgres -Fc fineract_default > out/fresh-pg
 ./scripts/save_report_sql.sh   # PostgreSQL SQL of the seeded reports, put back after each copy
 ```
 
-What differs between the MariaDB source and the fresh PostgreSQL target (same release):
+What differs between the MariaDB source and the fresh PostgreSQL target (Fineract 1.16.1; other releases
+have other counts):
 
 | | MariaDB (seeded) | PostgreSQL (fresh) |
 |---|---|---|
@@ -99,21 +136,29 @@ curl -o $S/lib/postgresql-42.7.13.jar $M/org/postgresql/postgresql/42.7.13/postg
 cd ..
 ```
 
-Every Fineract instance on MariaDB is stopped first. Then:
+Every Fineract instance on MariaDB is stopped first, batch workers included: the copy scripts stop if any
+other session is still connected to the Fineract databases (a precaution only; see "Environments" for
+`read_only`). Then, in this order:
 
 ```sh
+S="python3 -I scripts/snapshot.py"
+$S --engine mariadb  --container poc-mariadb  --database fineract_default --out out/before
+$S --engine mariadb  --container poc-mariadb  --database fineract_tenants --out out/before-tenants --tenant-tables
 ./scripts/copy_with_seatunnel.sh   # Apache SeaTunnel 3.1.0 (Zeta engine, local mode) into fineract_default
-./scripts/copy_with_pgloader.sh    # pgloader 3.6.10, for comparison, into fineract_pgl
-python3 scripts/snapshot.py --engine postgres --container poc-postgres --database fineract_default --out out/after-seatunnel
-python3 scripts/compare.py out/before out/after-seatunnel
+$S --engine postgres --container poc-postgres --database fineract_default --out out/after
+$S --engine postgres --container poc-postgres --database fineract_tenants --out out/after-tenants --tenant-tables
+python3 -I scripts/compare.py out/before out/after --report out/reconciliation.md
+python3 -I scripts/compare.py out/before-tenants out/after-tenants --report out/reconciliation-tenants.md
+./scripts/copy_with_pgloader.sh    # optional: pgloader 3.6.10, for comparison, into fineract_pgl
 ```
 
 Steps (both tools): empty the Liquibase-created target (keeping `DATABASECHANGELOG`), create the user
-datatables the way Fineract does on PostgreSQL (`scripts/gen_datatables_ddl.py`), copy, move every
-sequence past the copied ids (Spring Batch's from MariaDB's `BATCH_*_SEQ` tables), and put back the
-PostgreSQL SQL of the seeded reports.
+datatables the way Fineract does on PostgreSQL (`scripts/gen_datatables_ddl.py`), stop if any other source
+table has no table on PostgreSQL, copy, move every sequence past the copied ids (Spring Batch's from MariaDB's
+`BATCH_*_SEQ` tables), and put back the PostgreSQL SQL of the seeded reports. The SeaTunnel script then copies
+the tenant store's settings (`scripts/copy_tenant_store.py`, item 11 below).
 
-Results on the seeded database (27,485 rows, 30 MB):
+Results on the seeded database (27,485 rows in MariaDB, 25,430 of them copied; 30 MB):
 
 | | SeaTunnel 3.1.0 | pgloader 3.6.10 |
 |---|---|---|
@@ -121,9 +166,25 @@ Results on the seeded database (27,485 rows, 30 MB):
 | Copy time | 13 s (whole script 15 s) | 9 s (whole script 17 s, incl. restoring the schema) |
 | Reconciliation | all checks match | all checks match (after fixing a silently skipped table) |
 
-The reconciliation compares row counts of 282 tables, sums of 373 decimal columns, count and sum (UTC)
-of 485 date/time columns, the trial balance (326 GL account/side groups), and every loan (138) and
-savings account (153) balance.
+The reconciliation (`snapshot.py` on both sides, then `compare.py`) compares:
+
+- the row count of every copied table (282),
+- the sum of every decimal column (373), and the count and sum (in UTC, to the microsecond) of every date and
+  timestamp column (485) and of every `TIME` column (1),
+- every other column (2,118): integers and booleans by their sum, text, uuid, json and binary values by a
+  checksum of MD5(id | value) over the rows, so a changed value, or a value moved to another row, shows up,
+- the trial balance (326 GL account/side groups) and every loan and savings account balance,
+- in the tenant store: each tenant's name, time zone, country and joined date, the pool settings, and the OIDC
+  settings.
+
+It doesn't compare, on purpose: Liquibase's history and Spring Batch's sequence tables (not copied), the
+report SQL (replaced, see item 7), and where each tenant database is and how to log in to it (set for
+PostgreSQL). `--report` writes all of this, with a SHA-256 of every snapshot file, to a Markdown file to keep
+with the migration records (examples in `results/`).
+
+The column checks (`content_sums.tsv`, `time_sums.tsv`) and the tenant store copy were added after a review
+on 2026-12-04 and checked on a new run of both copies; see "Re-run after the review" at the end. The phase 3, 4
+and 3b numbers before that come from the first runs, which compared the other checks only.
 
 ### What we had to handle
 
@@ -151,21 +212,61 @@ savings account (153) balance.
 8. **Foreign keys during the load**: tables load in parallel, so the sink connects with
    `session_replication_role=replica` (a superuser or `rds_superuser`).
 9. **Time zones**: SeaTunnel runs with `-Duser.timezone=UTC` and PostgreSQL in UTC; every date and
-   timestamp matched to the microsecond, including `DATETIME` → `timestamp with time zone` columns.
+   timestamp matched to the microsecond, including `DATETIME` → `timestamp with time zone` columns. This assumes
+   every Fineract that wrote to MariaDB ran in UTC (Fineract's image sets `-Duser.timezone=UTC`): check that
+   first, or the move into `timestamp with time zone` shifts values in a way the reconciliation can't see.
+   `TIME` columns (one in 1.16.1; Fineract's develop branch adds `TIME(6)` columns to savings and account
+   transfer transactions) are compared too, but SeaTunnel keeping their microseconds is untested.
 10. **SeaTunnel 3.1.0 needs Java 17 or 21.** On Java 23 and later its engine fails with
     `getSubject is not supported`, and `bin/seatunnel.sh` runs the first `java` on `PATH` (not `JAVA_HOME`).
-    The script takes `SEATUNNEL_JAVA_HOME` from `.env` and stops early on a newer Java.
+    The script takes `SEATUNNEL_JAVA_HOME` from `.env` and stops on any Java other than 17 or 21.
+11. **The tenant store** is created by Liquibase on PostgreSQL from Fineract's environment variables, so its
+    settings are not the bank's. `scripts/copy_tenant_store.py` copies each tenant's name, time zone (a wrong one
+    shifts every business date), country and dates, the pool settings and the OIDC settings (the client secret
+    stays encrypted, so the master password must be the same). It keeps PostgreSQL's host, user and password, and
+    stops if a source tenant has no PostgreSQL row. It prints what must be set by hand: here the MariaDB-only JDBC
+    parameters `serverTimezone=UTC&useLegacyDatetimeCode=false&sessionVariables=time_zone='-00:00'`.
+12. **Report SQL is replaced with checks.** What it replaces is saved first (`out/report-sql-before-fixup.tsv`),
+    every update stops the script if its report isn't on the copy with the same id and name, and reports that
+    keep their MariaDB SQL (written by users) are listed in `out/reports-to-rewrite.txt`. A bank's own edits to a
+    seeded report are lost and can't be told apart without a stock MariaDB install to compare with.
+13. **Tables PostgreSQL doesn't have** (a custom or backup table) stop the copy: SeaTunnel would create them with
+    its own types (`ERROR_WHEN_SCHEMA_NOT_EXIST`). Views, routines, triggers and events on MariaDB are not
+    copied; they are listed in `out/source-objects.txt` (none here).
 
 ## Phase 4: Fineract on the copy
 
-Both instances run with scheduled jobs off while they are compared, so neither side changes:
+Before Fineract starts on the copy, its webhooks are turned off, so checks don't call the bank's partners
+(`sql/unquiet_target.sql` turns the same ones back on at go-live). Scheduled jobs (`POSTGRES_JOBS=false`) and
+external events (`FINERACT_EXTERNAL_EVENTS_ENABLED`, off by default) stay off on the copy too. Both instances
+run with scheduled jobs off while they are compared, so neither side changes:
 
 ```sh
+docker exec -i poc-postgres psql -U postgres -d fineract_default < sql/quiet_target.sql
 MARIADB_JOBS=false docker compose up -d fineract-mariadb fineract-postgres   # :8443 MariaDB, :8444 the copy
 python3 -I scripts/compare_api.py --fresh https://localhost:8445            # same questions to both, diff the JSON
-python3 -I scripts/write_test.py                                            # new work on the copy
-POSTGRES_JOBS=true docker compose up -d fineract-postgres && python3 -I scripts/jobs_test.py
 ```
+
+Tests that write (new loans, jobs) must never run on the database that goes live. They run on a throw-away
+clone of the copy, with its own tenant store pointing at it:
+
+```sh
+docker compose stop fineract-postgres                       # CREATE DATABASE ... TEMPLATE needs no one connected
+docker exec poc-postgres psql -U postgres -c "CREATE DATABASE fineract_check TEMPLATE fineract_default OWNER fineract" \
+  -c "CREATE DATABASE fineract_tenants_check TEMPLATE fineract_tenants OWNER fineract"
+docker exec poc-postgres psql -U postgres -d fineract_tenants_check \
+  -c "UPDATE tenant_server_connections SET schema_name = 'fineract_check'"
+docker compose run -d --name poc-fineract-check -p 127.0.0.1:8446:8443 \
+  -e FINERACT_HIKARI_JDBC_URL=jdbc:postgresql://postgres:5432/fineract_tenants_check \
+  -e FINERACT_DEFAULT_TENANTDB_NAME=fineract_check \
+  -e FINERACT_MODE_BATCH_MANAGER_ENABLED=true -e FINERACT_MODE_BATCH_WORKER_ENABLED=true fineract-postgres
+python3 -I scripts/write_test.py --target https://localhost:8446 --database fineract_check
+python3 -I scripts/jobs_test.py --target https://localhost:8446 --database fineract_check
+docker rm -f poc-fineract-check && docker exec poc-postgres psql -U postgres \
+  -c "DROP DATABASE fineract_check" -c "DROP DATABASE fineract_tenants_check"
+```
+
+(The phase 4 results below come from the first run, where these tests ran on `fineract_default` itself.)
 
 `--fresh` is optional: a third Fineract on a fresh PostgreSQL install of the same release (the phase 2 dump,
 no copied data). A call that fails on the copy is tried there too, to tell copy problems from PostgreSQL ones:
@@ -182,7 +283,7 @@ docker compose run -d --name poc-fineract-fresh -p 127.0.0.1:8445:8443 \
 **Start-up.** Fineract 1.16.1 starts on the copy in 1 to 2 minutes, like on MariaDB. Liquibase has nothing to
 do: the copy keeps the target's own `DATABASECHANGELOG` (2,065 rows before and after).
 
-**Same answers.** `compare_api.py` makes 1,126 read-only calls on each side, with every id taken from the
+**Same answers** (Fineract 1.16.1). `compare_api.py` makes 1,126 read-only calls on each side, with every id taken from the
 MariaDB source: reference data, every client, group and center, every loan with its schedule and
 transactions, every savings, deposit and share account, all journal entries, the datatable rows, and every
 seeded report.
@@ -210,8 +311,8 @@ What differs, and why:
    MariaDB finds such links before the move (code columns whose code only matches when case is ignored).
 2. **Loan list total**: `/loans` reports `totalFilteredRecords` 0 on MariaDB and 138 on PostgreSQL. Fineract counts
    rows with `SQL_CALC_FOUND_ROWS`/`FOUND_ROWS()` on MySQL and MariaDB only; PostgreSQL gets the right number.
-3. **Reports: 24 fail on PostgreSQL, and fail the same way on a fresh PostgreSQL install**, so not because of the copy
-   (`out/api-compare/reports-failing-on-postgresql.txt`):
+3. **Reports (Fineract 1.16.1): 24 fail on PostgreSQL, and fail the same way on a fresh PostgreSQL install**, so not
+   because of the copy (`results/reports-failing-on-postgresql.txt`):
    - 22 loan reports with a currency filter: Fineract 1.16 binds the "all currencies" value `-1` as a number and
      PostgreSQL won't compare it with the text column `currency_code` (`character varying = bigint`; MariaDB
      converts silently). A real currency code such as `USD` is rejected by the number check on both databases.
@@ -226,6 +327,11 @@ What differs, and why:
 5. **The 12 failing on both** are the 3 Email reports (no runner for that type) and 9 that fail on MariaDB too
    with the placeholder parameters the script passes; not looked into further.
 
+Fineract's develop branch, after 1.16.1, fixes the currency filter, Happy Birthday, TxnRunningBalances and five
+`CAST(… AS CHAR)` reports (FINERACT-2976, changeset `0293_fix_stretchy_report_sql`), so the next release should be
+measured again. `save_report_sql.sh` takes the report SQL from a fresh install of the same release, so those
+fixes reach the copy without a script change.
+
 **Behaviour users will notice** (the same on any PostgreSQL install, because PostgreSQL compares text exactly):
 
 | | MariaDB | PostgreSQL |
@@ -233,6 +339,7 @@ What differs, and why:
 | Log in as `MIFOS` (user is `mifos`) | 200 | 401 |
 | Tenant header `DEFAULT` (tenant is `default`) | 200 | 400 |
 | Client search `aziel` (client is `Aziel`) | 2 found | 0 found |
+| Create `Bob` when `bob` exists (a unique code, username or external id) | rejected as a duplicate | accepted (expected from the collations; not tested) |
 
 **New work on the copy** (`write_test.py`): create a client; take a loan through apply, approve, disburse
 and a repayment; deposit into savings; add a row to a copied datatable; create a new datatable, add a row,
@@ -247,6 +354,29 @@ all succeed; Spring Batch's ids continue after the copied ones.
 Rolling back is starting Fineract on MariaDB again (52 s here, with jobs on). Anything done on PostgreSQL after
 the switch is not in MariaDB, so the go/no-go decision has to be made before users work on PostgreSQL.
 
+**Rollback after go-live (not tested).** Once users have worked on PostgreSQL there are two ways back, and both
+need the business to agree: (a) go back to MariaDB and redo by hand everything done on PostgreSQL since go-live,
+which only works for a short time; or (b) copy PostgreSQL back into an empty MariaDB of the same release with the
+same tools (SeaTunnel batch or PostgreSQL CDC), and reconcile in the other direction. Known problems for (b):
+values that differ only by case (usernames, codes, external ids created on PostgreSQL) break MariaDB's
+case-insensitive unique keys; the seeded reports need their MySQL SQL back; `AUTO_INCREMENT` values and the
+`BATCH_*_SEQ` tables must be moved past the copied ids; and the large-object columns. Neither was tried here.
+
+**Environments.** The copy is the same everywhere; what changes is the switch-over and the database's limits.
+
+- systemd or bare metal: stop every Fineract service (and batch workers) on every host, change the datasource
+  settings (`FINERACT_HIKARI_*`, the tenant store connection) and start them again.
+- Docker Compose: as in this POC, with environment variables.
+- Kubernetes: scale the Fineract and batch worker deployments to 0, change the ConfigMap/Secret, roll out.
+- Managed databases (not tested): the sink's `session_replication_role=replica` needs a superuser
+  (`rds_superuser` on Amazon RDS; other providers not checked). The CDC source needs `binlog_format=ROW`,
+  `binlog_row_image=FULL` and long enough binlog retention through the provider's parameter settings (on RDS,
+  `mysql.rds_set_configuration('binlog retention hours', …)`), and `REPLICATION SLAVE, REPLICATION CLIENT, RELOAD`.
+- In production Fineract should use its own MariaDB account, not `root`: then `SET GLOBAL read_only = ON` can block
+  writes during the window (accounts with `SUPER` or `READ_ONLY ADMIN` bypass it).
+- Fineract's develop branch changes some defaults after 1.16.1 (for example the connection pool's isolation level
+  and a setting that blocks webhooks to private addresses); check the release notes of the release being moved.
+
 ## Phase 3b: CDC sync while Fineract keeps running
 
 For large databases the offline copy makes the maintenance window as long as the copy. With CDC (change data
@@ -260,14 +390,15 @@ docker compose up -d mariadb                 # config/mariadb/conf.d/binlog.cnf 
 docker compose up -d fineract-mariadb        # Fineract keeps working the whole time
 ./scripts/cdc_start.sh                       # CDC account, empty target, job, engine; first copy, then the binlog
 ./scripts/traffic.sh > out/traffic.log &     # optional: API traffic on MariaDB (inserts, updates, deletes)
-tools/apache-seatunnel-3.1.0/bin/seatunnel.sh -s <job id>   # pause: stop with a savepoint
+./scripts/cdc_pause.sh                       # pause: stop with a savepoint
 ./scripts/cdc_resume.sh                      # resume after a pause or a crash
 # maintenance window:
 docker compose stop fineract-mariadb         # every instance that writes to MariaDB
-./scripts/cdc_cutover.sh                     # catch up, stop, copy the rest, sequences, report SQL
-python3 scripts/snapshot.py --engine mariadb --container poc-mariadb --database fineract_default --out out/before-cdc
-python3 scripts/snapshot.py --engine postgres --container poc-postgres --database fineract_default --out out/after-cdc
-python3 scripts/compare.py out/before-cdc out/after-cdc
+./scripts/cdc_cutover.sh                     # catch up, stop, copy the rest, sequences, report SQL, tenant store
+python3 -I scripts/snapshot.py --engine mariadb --container poc-mariadb --database fineract_default --out out/before-cdc
+python3 -I scripts/snapshot.py --engine postgres --container poc-postgres --database fineract_default --out out/after-cdc
+python3 -I scripts/compare.py out/before-cdc out/after-cdc --report out/reconciliation-cdc.md
+# and the tenant store, as in phase 3; then sql/quiet_target.sql and phase 4
 ```
 
 What the run did: the sync started with Fineract running on MariaDB with its scheduled jobs on. Then
@@ -282,15 +413,18 @@ the SeaTunnel engine was killed (`kill -9`), left down for a minute, restarted a
 | Pause with a savepoint, 1 min of traffic, resume | resumed from the savepoint, the backlog applied |
 | Engine killed, 1 min of traffic, restart, resume | resumed from the last checkpoint, nothing copied again |
 | Cutover, from stopping Fineract to a ready PostgreSQL | **11 s**: Fineract stop 3 s, catch up 1 s, savepoint 2 s, copying 4 tables again 4 s, the rest 1 s |
-| Reconciliation (`compare.py`) | everything matches: 282 tables, 73,048 rows, 373 decimal and 485 date/time columns, trial balance, 1,272 loans, 153 savings accounts |
-| Client names (1,434 clients; 1,133 renamed, 415 of them during this sync, the rest by an earlier test run before it) | same hash of id and names on both sides |
+| Reconciliation (`compare.py`) | everything matches: 282 tables, 70,993 rows, 373 decimal and 485 date/time columns, trial balance (326 groups), 1,272 loans, 153 savings accounts |
+| Client names (1,434 clients; 1,133 renamed, 415 of them during this sync, the rest by an earlier test run before it) | same hash of id and names on both sides (a one-off query then; `content_sums.tsv` now checks every column this way) |
 | API comparison (`compare_api.py`, 5,662 calls) | the same 6 known differences as the offline copy (phase 4), nothing new |
 | `write_test.py`, `jobs_test.py` on the copy | pass |
 
 Compared with the offline copy on the same data (about 71,000 rows after the traffic): the offline script takes
 16 s, all of it inside the window, and that part grows with the database (hours for large ones). With CDC the
-window holds 11 s: the catch-up and the tables that are copied again (see 2 and 3 below), which don't grow
-with the rest of the database. Both then need the reconciliation and Fineract's start-up (1–2 min).
+window held 11 s: the catch-up, which depends on the changes still in flight, and the tables that are copied
+again (see 2 and 3 below). Of those, `m_command` gets a row for every command, so on a large install it grows
+with the database and makes the window longer: measure it in the dry run. Both then need the reconciliation
+and Fineract's start-up (1–2 min). The offline timings were taken with the binlog on (the compose file always
+turns it on), as a database that will use CDC would have it.
 
 ### What we had to handle (CDC)
 
@@ -321,8 +455,33 @@ with the rest of the database. Both then need the reconciliation and Fineract's 
 9. **The CDC account** needs only `RELOAD, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT` and `SELECT` on
    the Fineract and heartbeat databases.
 10. **No schema changes during the sync.** The job follows the tables that existed when it started. The cutover
-    stops if a datatable was added; adding columns or upgrading Fineract during the sync wasn't tested and
-    should wait until after the move.
+    stops if a datatable or any column was added or changed (`out/cdc-columns-at-start.tsv`); upgrading Fineract
+    during the sync should wait until after the move.
 11. **The first copy is slower than the batch copy** (2 min against 12 s here): it reads every table in
     chunks without locking it, while Fineract keeps writing.
+12. **The cutover only goes on after a clean savepoint.** If the sync doesn't stop with `SAVEPOINT_DONE`, the
+    cutover stops before changing anything on PostgreSQL. After that point the sync is stopped for good: if a later
+    step fails, fix the cause and run the remaining steps by hand (re-copy of `out/cdc-recopy-tables.txt`, the
+    large-object check, sequences, report SQL, tenant store, dropping `cdc_marker`); don't resume the sync.
+    `cdc_start.sh` and `cdc_resume.sh` keep the job id in `out/cdc-job-id`, so a resume always restores that job.
 
+## Re-run after the review (2026-12-04)
+
+A review of every script against Fineract's develop branch (1,070 commits after 1.16.1) led to the changes
+listed above: column checks for every column and for `TIME` columns, the tenant store copy and check, report SQL
+replaced with checks, a stop on unknown tables, the savepoint check at cutover, the check that no other session is
+connected, the schema check during CDC, webhooks off on the copy, and the pgloader script running from a fresh
+clone. The scripts needed no change for develop's new tables and columns: they read tables, keys and types from
+the databases at run time. Run again on the same data (MariaDB as left by phase 3b, 70,993 rows to copy):
+
+| | Result |
+|---|---|
+| SeaTunnel batch copy | 70,993 rows, copy 20 s, whole script 23 s |
+| Reconciliation | everything matches, including the 2,118 other columns, the `TIME` column and the tenant store |
+| Same reconciliation with 4 values changed on the copy on purpose (two first names swapped, a middle name, a foreign key, a boolean) | each one found |
+| Tenant store with the source's time zone, pool size and an OIDC row changed on purpose | the differences found, then copied, then everything matches |
+| CDC: start, pause, resume (from the saved job id), a change on MariaDB and back, cutover | cutover 16 s with the new steps; reconciliation: everything matches |
+| The "Fineract stopped" check with another session connected to MariaDB | stops the script |
+| pgloader from the rendered `.load` files | 70,993 rows; everything matches |
+
+The reconciliation reports of this run are in `results/`.

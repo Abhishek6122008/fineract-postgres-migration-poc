@@ -1,5 +1,6 @@
 -- pgloader run 1 of 2: every table except Liquibase's history and Spring Batch's tables.
 -- Quoted identifiers keep mixed-case names (stretchy_parameter columns, user datatables).
+-- The passwords below are placeholders: scripts/copy_with_pgloader.sh puts the ones from .env into a copy under out/.
 LOAD DATABASE
      FROM mysql://root:mariadb-poc@poc-mariadb:3306/fineract_default
      INTO postgresql://postgres:postgres-poc@poc-postgres:5432/fineract_pgl

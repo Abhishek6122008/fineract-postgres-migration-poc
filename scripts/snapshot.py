@@ -23,9 +23,17 @@ that can be compared between the source and the copy:
 
   row_counts.tsv     exact row count of every table
   decimal_sums.tsv   sum of every DECIMAL/NUMERIC column of every table
+  date_sums.tsv      count and sum (microseconds, in UTC) of every date and timestamp column
+  time_sums.tsv      count and sum (microseconds) of every TIME column
+  content_sums.tsv   count and checksum of every other column: integers and booleans are summed;
+                     text, uuid, json and binary values are hashed together with the row's id,
+                     so a changed value or a value moved to another row shows up
   trial_balance.tsv  journal entry count and amount per GL account and side
   loans.tsv          outstanding balances of every loan
   savings.tsv        balance of every savings account
+
+With --tenant-tables (the tenant store database) it also writes tenants.tsv,
+tenant_connections.tsv (pool settings only, no host, user or password) and oidc.tsv.
 
 Usage:
   snapshot.py --engine mariadb  --container poc-mariadb  --database fineract_default --out out/before
@@ -114,6 +122,89 @@ def union_all(db, parts, chunk=200):
     return rows
 
 
+# Column types per engine for content_sums.tsv. Decimal, date/time and TIME columns have their own files.
+INTEGER = {"mariadb": {"tinyint", "smallint", "mediumint", "int", "bigint"},
+           "postgres": {"smallint", "integer", "bigint", "oid"}}
+BOOLEAN = {"mariadb": {"bit"}, "postgres": {"boolean"}}
+TEXT = {"mariadb": {"char", "varchar", "tinytext", "text", "mediumtext", "longtext", "uuid", "json", "enum", "set"},
+        "postgres": {"character", "character varying", "text", "uuid", "json", "jsonb"}}
+BINARY = {"mariadb": {"binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob"}, "postgres": {"bytea"}}
+
+
+def content_sums(db, schema, tables):
+    """Count and checksum of every integer, boolean, text, uuid, json and binary column, one scan per table.
+
+    Integers and booleans: the sum. Text and binary: the sum of the first 32 bits of MD5(id | value) over the rows
+    (MD5(value) where the table has no id column), the same bytes on both engines.
+    """
+    m = db.engine == "mariadb"
+    cols = db.query(f"SELECT table_name, column_name, data_type FROM information_schema.columns "
+                    f"WHERE table_schema = {schema} ORDER BY table_name, ordinal_position;")
+    by_table = {}
+    for t, c, dt in cols:
+        if t in tables:  # not views
+            by_table.setdefault(t, []).append((c, dt))
+
+    def check(c, dt, keyed):
+        q = db.quote(c)
+        if dt in INTEGER[db.engine]:
+            return f"SUM({q})" if m else f"SUM({q}::bigint)"
+        if dt in BOOLEAN[db.engine]:
+            return f"SUM({q} + 0)" if m else f"SUM({q}::int)"
+        if dt in BINARY[db.engine]:
+            v = f"MD5({q})" if m else f"md5({q})"
+        elif dt in TEXT[db.engine]:
+            v = f"CAST({q} AS CHAR)" if m else f"{q}::text"
+        else:
+            return None
+        if m:
+            v = f"CONCAT(`id`, '|', {v})" if keyed else v
+            return f"SUM(CAST(CONV(LEFT(MD5({v}), 8), 16, 10) AS UNSIGNED))"
+        v = f"\"id\"::text || '|' || {v}" if keyed else v
+        return f"SUM(('x' || left(md5({v}), 8))::bit(32)::bigint)"
+
+    statements, layout = [], []
+    for t, columns in by_table.items():
+        keyed = any(c.lower() == "id" for c, _ in columns)
+        parts, names = [], []
+        for c, dt in columns:
+            expr = check(c, dt, keyed)
+            if expr:
+                parts += [db.text(f"COUNT({db.quote(c)})"), db.text(expr)]
+                names.append(c.lower())
+        if names:
+            statements.append(f"SELECT {', '.join(parts)} FROM {db.quote(t)};")
+            layout.append((t.lower(), names))
+
+    rows = []
+    for i in range(0, len(statements), 50):
+        result = db.query("\n".join(statements[i:i + 50]))
+        if len(result) != len(statements[i:i + 50]):
+            sys.exit("content_sums: unexpected number of result rows")
+        for (t, names), values in zip(layout[i:i + 50], result):
+            for j, c in enumerate(names):
+                rows.append([t, c, values[2 * j], values[2 * j + 1]])
+    rows.sort()
+    return rows
+
+
+def write_tenant_store(db, out):
+    """The tenant store settings that matter after a move (no host, user or password: those differ on purpose)."""
+    tenants = db.query("SELECT identifier, name, timezone_id, " + db.text("country_id") + ", " + db.text("joined_date")
+                       + " FROM tenants ORDER BY identifier;")
+    write_tsv(out / "tenants.tsv", ["identifier", "name", "timezone_id", "country_id", "joined_date"], tenants)
+    pool = ["auto_update", "pool_initial_size", "pool_validation_interval", "pool_remove_abandoned",
+            "pool_remove_abandoned_timeout", "pool_log_abandoned", "pool_abandon_when_percentage_full",
+            "pool_test_on_borrow", "pool_max_active", "pool_min_idle", "pool_max_idle", "pool_suspect_timeout",
+            "pool_time_between_eviction_runs_millis", "pool_min_evictable_idle_time_millis"]
+    conns = db.query("SELECT t.identifier, " + ", ".join(db.text(f"c.{p}") for p in pool)
+                     + " FROM tenants t JOIN tenant_server_connections c ON c.id = t.oltp_id ORDER BY t.identifier;")
+    write_tsv(out / "tenant_connections.tsv", ["identifier"] + pool, conns)
+    oidc = db.query("SELECT tenant_id, provider_type, issuer_uri, client_id, " + db.text("enabled")
+                    + " FROM m_tenant_oidc_config ORDER BY tenant_id;")
+    write_tsv(out / "oidc.tsv", ["tenant_id", "provider_type", "issuer_uri", "client_id", "enabled"], oidc)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--engine", choices=["mariadb", "postgres"], required=True)
@@ -122,7 +213,7 @@ def main():
     p.add_argument("--user")
     p.add_argument("--out", required=True)
     p.add_argument("--tenant-tables", action="store_true",
-                   help="only row counts and decimal sums (for the tenant store database)")
+                   help="the tenant store database: its settings instead of the balances")
     a = p.parse_args()
 
     env = load_env()
@@ -164,13 +255,34 @@ def main():
     dates.sort()
     write_tsv(out / "date_sums.tsv", ["table", "column", "non_null", "sum_micros_since_1970_utc"], dates)
 
+    # TIME columns (time of day, no date): count and sum of microseconds since midnight.
+    if db.engine == "mariadb":
+        time_kind = "('time')"
+        tmicros = lambda c: (f"SUM(HOUR({db.quote(c)}) * 3600000000 + MINUTE({db.quote(c)}) * 60000000 "
+                             f"+ SECOND({db.quote(c)}) * 1000000 + MICROSECOND({db.quote(c)}))")
+    else:
+        time_kind = "('time without time zone')"
+        tmicros = lambda c: f"SUM((EXTRACT(EPOCH FROM {db.quote(c)}) * 1000000)::numeric(30,0))"
+    time_cols = db.query(f"SELECT table_name, column_name FROM information_schema.columns "
+                         f"WHERE table_schema = {schema} AND data_type IN {time_kind} ORDER BY table_name, column_name;")
+    times = union_all(db, [f"SELECT '{t.lower()}', '{c.lower()}', {db.text(f'COUNT({db.quote(c)})')}, "
+                           f"{db.text(tmicros(c))} FROM {db.quote(t)}" for t, c in time_cols])
+    times.sort()
+    write_tsv(out / "time_sums.tsv", ["table", "column", "non_null", "sum_micros_since_midnight"], times)
+
+    content = content_sums(db, schema, set(tables))
+    write_tsv(out / "content_sums.tsv", ["table", "column", "non_null", "checksum"], content)
+
     summary = {
         "engine": a.engine, "database": a.database,
         "tables": len(tables), "rows": sum(int(r[1]) for r in counts),
-        "decimal_columns": len(columns), "date_columns": len(date_cols),
+        "decimal_columns": len(columns), "date_columns": len(date_cols), "time_columns": len(time_cols),
+        "content_columns": len(content),
     }
 
-    if not a.tenant_tables:
+    if a.tenant_tables:
+        write_tenant_store(db, out)
+    else:
         tb = db.query(f"SELECT {db.text('account_id')}, {db.text('type_enum')}, {db.text('COUNT(*)')}, "
                       f"{db.text('SUM(amount)')} FROM acc_gl_journal_entry "
                       f"GROUP BY account_id, type_enum ORDER BY account_id, type_enum;")

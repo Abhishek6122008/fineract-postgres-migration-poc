@@ -52,6 +52,28 @@ def env():
     return vals
 
 
+def check_target_and_list_objects(maria, pg_tables, tables):
+    """Stop if a table to copy has no table on PostgreSQL: SeaTunnel would create it with the wrong types (a
+    custom or backup table, a datatable Fineract doesn't know). Write out/source-objects.txt: the views, routines,
+    triggers and events on MariaDB, which no copy takes along."""
+    target = {t.lower() for t in pg_tables}
+    missing = sorted(t for t in tables if t.lower() not in target)
+    if missing:
+        raise SystemExit(f"FAILED: these MariaDB tables have no table on PostgreSQL: {missing}. Create them there "
+                         f"first (with the right types) or drop them from the source if they aren't Fineract's.")
+    objects = maria("SELECT 'view', table_name FROM information_schema.views WHERE table_schema = DATABASE() "
+                    "UNION ALL SELECT routine_type, routine_name FROM information_schema.routines "
+                    "WHERE routine_schema = DATABASE() "
+                    "UNION ALL SELECT 'trigger', trigger_name FROM information_schema.triggers "
+                    "WHERE trigger_schema = DATABASE() "
+                    "UNION ALL SELECT 'event', event_name FROM information_schema.events WHERE event_schema = DATABASE();")
+    (ROOT / "out").mkdir(exist_ok=True)
+    (ROOT / "out" / "source-objects.txt").write_text("".join(f"{k}\t{n}\n" for k, n in objects))
+    if objects:
+        print(f"NOTE: {len(objects)} views, routines, triggers or events on MariaDB are not copied "
+              f"(out/source-objects.txt): recreate them on PostgreSQL by hand if they are needed.")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--database", default="fineract_default")
@@ -75,6 +97,9 @@ def main():
 
     tables = [r[0] for r in maria("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() "
                                   "AND table_type = 'BASE TABLE' ORDER BY table_name;") if r[0].lower() not in SKIP]
+    check_target_and_list_objects(maria, {r[0] for r in pg(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE';")},
+        tables)
     with_pk = {r[0] for r in maria("SELECT table_name FROM information_schema.table_constraints "
                                    "WHERE table_schema = DATABASE() AND constraint_type = 'PRIMARY KEY';")}
     unique = {}

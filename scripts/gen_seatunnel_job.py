@@ -42,6 +42,28 @@ def env():
     return vals
 
 
+def check_target_and_list_objects(maria, pg_tables, tables):
+    """Stop if a table to copy has no table on PostgreSQL: SeaTunnel would create it with the wrong types (a
+    custom or backup table, a datatable Fineract doesn't know). Write out/source-objects.txt: the views, routines,
+    triggers and events on MariaDB, which no copy takes along."""
+    target = {t.lower() for t in pg_tables}
+    missing = sorted(t for t in tables if t.lower() not in target)
+    if missing:
+        raise SystemExit(f"FAILED: these MariaDB tables have no table on PostgreSQL: {missing}. Create them there "
+                         f"first (with the right types) or drop them from the source if they aren't Fineract's.")
+    objects = maria("SELECT 'view', table_name FROM information_schema.views WHERE table_schema = DATABASE() "
+                    "UNION ALL SELECT routine_type, routine_name FROM information_schema.routines "
+                    "WHERE routine_schema = DATABASE() "
+                    "UNION ALL SELECT 'trigger', trigger_name FROM information_schema.triggers "
+                    "WHERE trigger_schema = DATABASE() "
+                    "UNION ALL SELECT 'event', event_name FROM information_schema.events WHERE event_schema = DATABASE();")
+    (ROOT / "out").mkdir(exist_ok=True)
+    (ROOT / "out" / "source-objects.txt").write_text("".join(f"{k}\t{n}\n" for k, n in objects))
+    if objects:
+        print(f"NOTE: {len(objects)} views, routines, triggers or events on MariaDB are not copied "
+              f"(out/source-objects.txt): recreate them on PostgreSQL by hand if they are needed.")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--database", default="fineract_default")
@@ -61,6 +83,18 @@ def main():
     if a.tables:
         wanted = set((ROOT / a.tables).read_text().split())
         candidates = [t for t in candidates if t in wanted]
+
+    def maria(sql):
+        out = subprocess.run(["docker", "exec", "-i", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb",
+                              "mariadb", "-uroot", "-N", "-B", a.database], input=sql, capture_output=True, text=True,
+                             check=True).stdout
+        return [line.split("\t") for line in out.splitlines() if line]
+    pg_tables = set(subprocess.run(
+        ["docker", "exec", "-e", f"PGPASSWORD={e['POSTGRES_PASSWORD']}", "poc-postgres", "psql", "-U", "postgres",
+         "-d", a.database, "-Atc",
+         "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"],
+        capture_output=True, text=True, check=True).stdout.split("\n")) - {""}
+    check_target_and_list_objects(maria, pg_tables, candidates)
 
     # Empty source tables need no copy (the target was emptied before), which also keeps out the
     # tables SeaTunnel can't write: the PostgreSQL schema stores oauth tokens and credit reports as
@@ -157,8 +191,9 @@ sink {{
     generate_sink_sql = true
     database = "{a.database}"
     table = "public.${{table_name}}"
-    # Liquibase already created the Fineract tables; only user-created datatables are new.
-    schema_save_mode = "CREATE_SCHEMA_WHEN_NOT_EXIST"
+    # Every table exists already: Liquibase created Fineract's, prepare_target created the user datatables the way
+    # Fineract does. A missing table is an error, not something for SeaTunnel to create with its own types.
+    schema_save_mode = "ERROR_WHEN_SCHEMA_NOT_EXIST"
     # The target is emptied by sql/prepare_target.sql first.
     data_save_mode = "APPEND_DATA"
     enable_upsert = false
