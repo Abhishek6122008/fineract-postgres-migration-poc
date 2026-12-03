@@ -20,7 +20,8 @@
 Liquibase creates every Fineract table on the target, but not the datatables users added at runtime
 (registered in x_registered_table). SeaTunnel can create missing tables, but not the way Fineract
 does (wrong owner, no identity on id, no foreign keys, varchar lengths in bytes, text as varchar).
-This writes them the way Fineract's DatatableWriteServiceImpl creates them on PostgreSQL:
+This writes them the way Fineract creates them on PostgreSQL (DatatableWriteServiceImpl in 1.16.1; on the
+develop branch the same code moved to DatatableSchemaServiceImpl):
 the table name quoted (case kept), a bigint identity id for multi-row tables, the same primary key,
 foreign keys, unique constraints and indexes, and Fineract's PostgreSQL column types.
 """

@@ -1,0 +1,24 @@
+function pg_catalog.extract(unknown, integer) does not exist             Happy Birthday
+operator does not exist: character varying = bigint                      Client Loans Listing
+operator does not exist: character varying = bigint                      Loans Awaiting Disbursal
+operator does not exist: character varying = bigint                      Loans Awaiting Disbursal Summary
+operator does not exist: character varying = bigint                      Loans Awaiting Disbursal Summary by Month
+operator does not exist: character varying = bigint                      Loans Pending Approval
+operator does not exist: character varying = bigint                      Active Loans - Summary
+operator does not exist: character varying = bigint                      Active Loans - Details
+operator does not exist: character varying = bigint                      Obligation Met Loans Details
+operator does not exist: character varying = bigint                      Obligation Met Loans Summary
+operator does not exist: character varying = bigint                      Portfolio at Risk
+operator does not exist: character varying = bigint                      Portfolio at Risk by Branch
+operator does not exist: character varying = bigint                      Funds Disbursed Between Dates Summary
+operator does not exist: character varying = bigint                      Funds Disbursed Between Dates Summary by Office
+operator does not exist: character varying = bigint                      Written-Off Loans
+operator does not exist: character varying = bigint                      Aging Summary (Arrears in Weeks)
+operator does not exist: character varying = bigint                      Rescheduled Loans
+operator does not exist: character varying = bigint                      Active Loans Passed Final Maturity
+operator does not exist: character varying = bigint                      Active Loans Passed Final Maturity Summary
+operator does not exist: character varying = bigint                      Active Loans in last installment
+operator does not exist: character varying = bigint                      Active Loans in last installment Summary
+operator does not exist: character varying = bigint                      Active Loans by Disbursal Period
+operator does not exist: character varying = bigint                      Aging Summary (Arrears in Months)
+syntax error at or near "$1"                                             TxnRunningBalances
