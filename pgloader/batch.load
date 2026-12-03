@@ -1,5 +1,6 @@
 -- pgloader run 2 of 2: Spring Batch's tables (upper case on MariaDB, lower case on PostgreSQL) and
 -- batch_custom_job_parameters, which run 1's exclusion also matches: pgloader matches names case-insensitively.
+-- The passwords below are placeholders: scripts/copy_with_pgloader.sh puts the ones from .env into a copy under out/.
 LOAD DATABASE
      FROM mysql://root:mariadb-poc@poc-mariadb:3306/fineract_default
      INTO postgresql://postgres:postgres-poc@poc-postgres:5432/fineract_pgl

@@ -2,6 +2,10 @@
 # The source side (MariaDB + Fineract) runs the official Apache Fineract release jar.
 # Data directories live under ./data so they stay out of Docker's own storage.
 
+# A fixed project name, so the network is fineract-pg-migration-poc_default whatever the folder is called
+# (scripts/copy_with_pgloader.sh joins it).
+name: fineract-pg-migration-poc
+
 x-fineract: &fineract
   image: azul/zulu-openjdk-alpine:25-jre-headless
   user: "1000:1000"
