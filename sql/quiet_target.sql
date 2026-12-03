@@ -19,9 +19,10 @@
 -- so checks on the copy don't call the bank's partners. The ids are kept in their own schema (not public,
 -- so snapshots don't see it); sql/unquiet_target.sql turns the same webhooks back on at go-live.
 -- Keep FINERACT_EXTERNAL_EVENTS_ENABLED=false and scheduled jobs off (POSTGRES_JOBS=false) on the copy too.
--- Running it twice keeps the first list.
+-- Running it again adds webhooks that became active since; emptying the target (sql/prepare_target.sql) drops the list.
 
 CREATE SCHEMA IF NOT EXISTS migration;
-CREATE TABLE IF NOT EXISTS migration.quiet_hooks AS SELECT id FROM m_hook WHERE is_active;
+CREATE TABLE IF NOT EXISTS migration.quiet_hooks (id bigint PRIMARY KEY);
+INSERT INTO migration.quiet_hooks SELECT id FROM m_hook WHERE is_active ON CONFLICT DO NOTHING;
 UPDATE m_hook SET is_active = false WHERE id IN (SELECT id FROM migration.quiet_hooks);
 SELECT count(*) AS webhooks_turned_off FROM migration.quiet_hooks;
