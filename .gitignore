@@ -6,3 +6,4 @@ tools/
 # generated SeaTunnel jobs (they contain the passwords from .env)
 seatunnel/*.conf
 __pycache__/
+out.*/
