@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+# Phase 2: find the seeded reports a bank has edited. The copy replaces every seeded report's SQL with the stock
+# PostgreSQL SQL of the release, so such edits would be lost without anyone noticing. Compares each seeded
+# report and parameter on MariaDB with a stock MariaDB install of the same release (database fineract_stock,
+# created once by the release's Liquibase) and lists those that differ in $OUT/reports-edited.txt: redo
+# those edits in the PostgreSQL SQL after the copy. Usage: DB=<database> scripts/find_edited_reports.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+. scripts/lib.sh
+STOCK=fineract_stock
+[ -n "$(maria -e "SHOW DATABASES LIKE '$STOCK'")" ] || { step "stock MariaDB install ($STOCK)"; fresh_mariadb_schema "$STOCK"; echo done; }
+
+maria -e "
+SELECT CONCAT('report ', s.id, ' ', s.report_name) FROM stretchy_report s
+  JOIN \`$STOCK\`.stretchy_report k ON k.id = s.id AND k.report_name = s.report_name
+ WHERE NOT (s.report_sql <=> k.report_sql)
+UNION ALL
+SELECT CONCAT('parameter ', s.id, ' ', s.parameter_name) FROM stretchy_parameter s
+  JOIN \`$STOCK\`.stretchy_parameter k ON k.id = s.id AND k.parameter_name = s.parameter_name
+ WHERE NOT (s.parameter_sql <=> k.parameter_sql)" > "$OUT/reports-edited.txt"
+if [ -s "$OUT/reports-edited.txt" ]; then
+  echo "$(wc -l < "$OUT/reports-edited.txt") seeded reports or parameters were edited on $DB (their edits are lost by the copy):"
+  sed 's/^/  /' "$OUT/reports-edited.txt"
+else
+  echo "no seeded report or parameter was edited on $DB"
+fi

@@ -17,7 +17,9 @@
 # under the License.
 #
 # Phase 3b: start the CDC sync. SeaTunnel copies every table once, then follows MariaDB's binlog and
-# applies each change to PostgreSQL, while Fineract keeps running on MariaDB.
+# applies each change to PostgreSQL, while Fineract keeps running on MariaDB. The few tables the sync can't
+# follow are copied here too, and only their changes since then at cutover (scripts/cdc_followup.py).
+# One sync per tenant database: DB=<database> scripts/cdc_start.sh (default fineract_default).
 # Pause:   scripts/cdc_pause.sh   (stops with a savepoint)
 # Resume:  scripts/cdc_resume.sh   (after a pause or a crash, from where it stopped)
 # Finish:  stop Fineract on MariaDB, then scripts/cdc_cutover.sh
@@ -51,18 +53,30 @@ pg -c 'DROP TABLE IF EXISTS cdc_marker'
 took "$t"
 
 t=$(date +%s); step "3. generate the CDC job"
-python3 -I scripts/gen_seatunnel_cdc_job.py --database "$DB" > out/cdc-job.txt
-schema_columns > out/cdc-columns-at-start.tsv
+python3 -I scripts/gen_seatunnel_cdc_job.py --database "$DB" --out "$OUT/cdc-sync.conf" --out-dir "$OUT" \
+  --job-name "$CDC_JOB_NAME" --server-ids "$CDC_SERVER_IDS" > "$OUT/cdc-job.txt"
+schema_columns > "$OUT/cdc-columns-at-start.tsv"
 took "$t"
-sed 's/^/     /' out/cdc-job.txt
+sed 's/^/     /' "$OUT/cdc-job.txt"
 
 t=$(date +%s); step "4. start the SeaTunnel engine"; start_engine; took "$t"
 
 t=$(date +%s); step "5. submit the CDC job"
-"$SEATUNNEL_HOME/bin/seatunnel.sh" --config seatunnel/cdc-sync.conf --async \
-  > out/cdc-submit.log 2>&1 || { echo "FAILED, see out/cdc-submit.log"; exit 1; }
+"$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$OUT/cdc-sync.conf" --async \
+  > "$OUT/cdc-submit.log" 2>&1 || { echo "FAILED, see $OUT/cdc-submit.log"; exit 1; }
 for _ in $(seq 30); do [ -n "$(cdc_running_job)" ] && break; sleep 2; done
 took "$t"
 [ -n "$(cdc_running_job)" ] || { echo "FAILED: the job didn't start, see $SEATUNNEL_HOME/logs/" >&2; exit 1; }
 cdc_running_job > "$CDC_JOB_FILE"
+
+t=$(date +%s); step "6. copy the tables the sync can't follow"
+# Where each one stands first, so the cutover only needs what changed after this point.
+python3 -I scripts/cdc_followup.py mark --database "$DB" --out-dir "$OUT" > "$OUT/cdc-marks.log"
+if [ -s "$OUT/cdc-recopy-tables.txt" ]; then
+  python3 -I scripts/gen_seatunnel_job.py --database "$DB" --tables "$OUT/cdc-recopy-tables.txt" \
+    --out "$OUT/recopy-start.conf" --out-dir "$OUT" > /dev/null
+  JAVA_OPTS="-Duser.timezone=UTC" "$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$OUT/recopy-start.conf" -m local \
+    > "$OUT/cdc-recopy-start.log" 2>&1 || { echo "FAILED, see $OUT/cdc-recopy-start.log"; exit 1; }
+fi
+took "$t"
 echo "job $(cdc_running_job) running; status: curl -s localhost:8080/running-jobs   engine log: $SEATUNNEL_HOME/logs/"

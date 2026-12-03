@@ -24,10 +24,11 @@ Fineract keeps running on MariaDB. Every table is sorted into one of four groups
   synced with a key      no primary key, but a unique key that PostgreSQL has too: that key is declared
   copied at cutover      no key at all (updates and deletes can't be matched), or a column of MariaDB's
                          UUID type (unknown to SeaTunnel's MySQL catalog, and the CDC source has no
-                         per-table query to read it as text): left out and copied again in full at
-                         cutover by the batch job, which casts it (out/cdc-recopy-tables.txt)
+                         per-table query to read it as text): left out of the sync, copied by the batch
+                         job at the start and their changes at cutover (<out-dir>/cdc-recopy-tables.txt,
+                         scripts/cdc_followup.py)
   must stay empty        large-object (oid) columns on PostgreSQL, which SeaTunnel can't write
-                         (out/cdc-must-be-empty.txt, checked at cutover)
+                         (<out-dir>/cdc-must-be-empty.txt, checked at cutover)
 
 Plus the heartbeat table cdc_heartbeat.cdc_marker: the cutover writes a value into it on MariaDB and waits
 until it arrives on PostgreSQL, to know the sync has caught up.
@@ -52,9 +53,9 @@ def env():
     return vals
 
 
-def check_target_and_list_objects(maria, pg_tables, tables):
+def check_target_and_list_objects(maria, pg_tables, tables, out_dir):
     """Stop if a table to copy has no table on PostgreSQL: SeaTunnel would create it with the wrong types (a
-    custom or backup table, a datatable Fineract doesn't know). Write out/source-objects.txt: the views, routines,
+    custom or backup table, a datatable Fineract doesn't know). Write <out-dir>/source-objects.txt: the views, routines,
     triggers and events on MariaDB, which no copy takes along."""
     target = {t.lower() for t in pg_tables}
     missing = sorted(t for t in tables if t.lower() not in target)
@@ -67,17 +68,20 @@ def check_target_and_list_objects(maria, pg_tables, tables):
                     "UNION ALL SELECT 'trigger', trigger_name FROM information_schema.triggers "
                     "WHERE trigger_schema = DATABASE() "
                     "UNION ALL SELECT 'event', event_name FROM information_schema.events WHERE event_schema = DATABASE();")
-    (ROOT / "out").mkdir(exist_ok=True)
-    (ROOT / "out" / "source-objects.txt").write_text("".join(f"{k}\t{n}\n" for k, n in objects))
+    (ROOT / out_dir).mkdir(parents=True, exist_ok=True)
+    (ROOT / out_dir / "source-objects.txt").write_text("".join(f"{k}\t{n}\n" for k, n in objects))
     if objects:
         print(f"NOTE: {len(objects)} views, routines, triggers or events on MariaDB are not copied "
-              f"(out/source-objects.txt): recreate them on PostgreSQL by hand if they are needed.")
+              f"({out_dir}/source-objects.txt): recreate them on PostgreSQL by hand if they are needed.")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--database", default="fineract_default")
-    p.add_argument("--out", default="seatunnel/cdc-sync.conf")
+    p.add_argument("--out", default="out/cdc-sync.conf")
+    p.add_argument("--out-dir", default="out", help="where the table lists and source-objects.txt go")
+    p.add_argument("--job-name", default="fineract-cdc-sync-fineract_default")
+    p.add_argument("--server-ids", default="5400-5404", help="MariaDB replica ids, unique for each running sync")
     p.add_argument("--parallelism", type=int, default=2)
     p.add_argument("--checkpoint-ms", type=int, default=10000)
     a = p.parse_args()
@@ -99,7 +103,7 @@ def main():
                                   "AND table_type = 'BASE TABLE' ORDER BY table_name;") if r[0].lower() not in SKIP]
     check_target_and_list_objects(maria, {r[0] for r in pg(
         "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE';")},
-        tables)
+        tables, a.out_dir)
     with_pk = {r[0] for r in maria("SELECT table_name FROM information_schema.table_constraints "
                                    "WHERE table_schema = DATABASE() AND constraint_type = 'PRIMARY KEY';")}
     unique = {}
@@ -143,7 +147,7 @@ def main():
 # {len(recopy)} copied again at cutover (no key), {len(empty)} must stay empty (large objects on PostgreSQL).
 env {{
   # The scripts find the running sync by this name (a job restored from a checkpoint gets a new id).
-  job.name = "fineract-cdc-sync"
+  job.name = "{a.job_name}"
   parallelism = {a.parallelism}
   job.mode = "STREAMING"
   checkpoint.interval = {a.checkpoint_ms}
@@ -167,7 +171,7 @@ source {{
     # Copy everything first, then follow the binlog from the position the copy started at.
     startup.mode = "initial"
     # Each binlog reader registers with MariaDB like a replica, so it needs a server id no one else uses.
-    server-id = "5400-5404"
+    server-id = "{a.server_ids}"
     server-time-zone = "UTC"
   }}
 }}
@@ -209,9 +213,9 @@ sink {{
     out = ROOT / a.out
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(conf)
-    (ROOT / "out").mkdir(exist_ok=True)
-    (ROOT / "out/cdc-recopy-tables.txt").write_text("".join(t + "\n" for t in recopy))
-    (ROOT / "out/cdc-must-be-empty.txt").write_text("".join(t + "\n" for t in empty))
+    (ROOT / a.out_dir).mkdir(parents=True, exist_ok=True)
+    (ROOT / a.out_dir / "cdc-recopy-tables.txt").write_text("".join(t + "\n" for t in recopy))
+    (ROOT / a.out_dir / "cdc-must-be-empty.txt").write_text("".join(t + "\n" for t in empty))
     print(f"wrote {out.relative_to(ROOT)}: {len(synced)} synced ({len(declared)} with a declared key: "
           f"{sorted(declared)}), copied at cutover: {recopy}, must stay empty: {empty}")
 

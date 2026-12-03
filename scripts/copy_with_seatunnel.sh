@@ -21,16 +21,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/lib.sh
-LOG=out/seatunnel-copy.log
+LOG=$OUT/seatunnel-copy.log
 seatunnel_java
 fineract_on_mariadb_stopped
 
 all=$(date +%s)
 t=$(date +%s); step "1. empty the target, create user datatables"; prepare_target; took "$t"
-t=$(date +%s); step "2. generate the SeaTunnel job"; python3 -I scripts/gen_seatunnel_job.py --database "$DB" > /dev/null; took "$t"
+t=$(date +%s); step "2. generate the SeaTunnel job"; python3 -I scripts/gen_seatunnel_job.py --database "$DB" --out "$OUT/full-copy.conf" --out-dir "$OUT" > /dev/null; took "$t"
 
 t=$(date +%s); step "3. copy with SeaTunnel"
-JAVA_OPTS="-Duser.timezone=UTC" "$SEATUNNEL_HOME/bin/seatunnel.sh" --config seatunnel/full-copy.conf -m local > "$LOG" 2>&1 \
+JAVA_OPTS="-Duser.timezone=UTC" "$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$OUT/full-copy.conf" -m local > "$LOG" 2>&1 \
   || { echo "FAILED, see $LOG"; exit 1; }
 took "$t"
 grep -E "Total (Read|Write|Failed) Count" "$LOG" | sed 's/^/     /'
