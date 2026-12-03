@@ -262,7 +262,7 @@ docker compose stop fineract-postgres                       # CREATE DATABASE ..
 docker exec poc-postgres psql -U postgres -c "CREATE DATABASE fineract_check TEMPLATE fineract_default OWNER fineract" \
   -c "CREATE DATABASE fineract_tenants_check TEMPLATE fineract_tenants OWNER fineract"
 docker exec poc-postgres psql -U postgres -d fineract_tenants_check \
-  -c "UPDATE tenant_server_connections SET schema_name = 'fineract_check'"
+  -c "UPDATE tenant_server_connections SET schema_name = 'fineract_check' WHERE schema_name = 'fineract_default'"
 docker compose run -d --name poc-fineract-check -p 127.0.0.1:8446:8443 \
   -e FINERACT_HIKARI_JDBC_URL=jdbc:postgresql://postgres:5432/fineract_tenants_check \
   -e FINERACT_DEFAULT_TENANTDB_NAME=fineract_check \
@@ -331,6 +331,14 @@ What differs, and why:
    all months: 149 rows instead of 151), and GeneralLedgerReport Table (the PostgreSQL version has no
    `account_name` column). 44 more return the same rows, but with lower-case column names (PostgreSQL folds
    unquoted aliases) and PostgreSQL type names.
+   The full rehearsal (below) a week later found 3 more, because the data and the date had moved on:
+   **Loan fully repaid** (loans closed 1 to 1,000 days ago: none on the first run's date) returns 385 rows on
+   PostgreSQL against 91 on MariaDB, as its PostgreSQL version groups by every repayment installment as well as the
+   loan; and the two **monthly Trends** reports leave out today's rows on MariaDB for part of the day. The MySQL
+   versions end their range at `DATE(NOW())`, and Fineract replaces `NOW()` with the server's time (UTC here) but
+   `CURDATE()` and `CURRENT_DATE` with the tenant's business date, so between the tenant's midnight and UTC's
+   (00:00 to 05:30 for a tenant in India) MariaDB uses yesterday. Neither comes from the copy (the reconciliation
+   matched), and none of these 7 is covered by FINERACT-2976.
 5. **The 12 failing on both** are the 3 Email reports (no runner for that type) and 9 that fail on MariaDB too
    with the placeholder parameters the script passes; not looked into further.
 
@@ -547,3 +555,22 @@ in a loop whose `docker exec -i` swallowed the rest of the list, so only the fir
 
 Still not covered: managed databases (no cloud account here), a large real-world database, MariaDB GTIDs, and
 whether every Fineract that wrote to MariaDB ran in UTC (a precaution, checked by the bank).
+
+## Full rehearsal (2026-12-04)
+
+Everything above, run once more from a fresh PostgreSQL in the README's order, with two tenants, in 28 minutes
+(the existing PostgreSQL data was moved aside; MariaDB stayed as the source):
+
+| Step | Result |
+|---|---|
+| Phase 2: fresh target, report SQL, edited-report check | Liquibase 34 s; 87 reports, 32 parameters saved; no edited seeded reports on either tenant |
+| Phase 3: `copy_all_tenants.sh` | tenant 2's database created, both tenants copied (16 s and 17 s) and reconciled, tenant store reconciled; 76 s in all |
+| pgloader comparison | 84,662 rows, everything matches |
+| Phase 4: API comparison | entity data the same; the reports as described above |
+| Phase 4: write and job tests on a clone | pass |
+| Phase 3b: two syncs with traffic (309 rounds, no failures) and jobs on, a pause and resume, a `kill -9` of the engine and resume of both | both cutovers reconcile; window 42 s for both tenants (Fineract stop 3 s, cutovers 17 s and 22 s) |
+| Go-live, new work on PostgreSQL, rollback | 102 s (72 s Liquibase), everything matches, Fineract on the rolled-back MariaDB takes new work |
+
+It found two problems, both fixed: the clone command in phase 4 pointed every tenant at the clone (now only the
+default tenant's row), and the list of webhooks turned off on the copy was kept from an earlier copy (now
+dropped when the target is emptied, and topped up when the switch-off runs again).

@@ -1,0 +1,238 @@
+== phase 2 04:12:14
+ Container poc-postgres  Started
+[Kpoc-fineract-postgres-schema exited with code 0
+liquibase: 34s
+{"engine": "postgres", "database": "fineract_default", "tables": 280, "rows": 4331, "decimal_columns": 372, "date_columns": 477, "time_columns": 1, "content_columns": 2120, "journal_entry_groups": 0, "loans": 0, "savings_accounts": 0, "seconds": 1.9}
+-rw-rw-r-- 1 abhi abhi 1236336 Dec  4 04:12 fineract_default.dump
+wrote out/pg-report-sql-fixups.sql: 87 reports, 32 parameters
+no seeded report or parameter was edited on fineract_default
+no seeded report or parameter was edited on fineract_t2
+== phase 3 04:12:55
+1. tenant store rows for new tenants          
+     created tenant tenant2: database fineract_t2 and its tenant store rows
+2. Liquibase for the new tenant databases     
+== tenant database fineract_default
+   1. empty the target, create user datatables   2s
+   2. generate the SeaTunnel job                 0s
+   3. copy with SeaTunnel                        13s
+        Total Read Count          :               84662
+        Total Write Count         :               84662
+        Total Failed Count        :                   0
+   4. reset sequences                            1s
+   5. restore PostgreSQL report SQL              0s
+   6. copy the tenant store settings             0s
+        SET BY HAND for tenant default (MariaDB values, may not suit PostgreSQL): {'schema_connection_parameters': "serverTimezone=UTC&useLegacyDatetimeCode=false&sessionVariables=time_zone='-00:00'"}
+        SET BY HAND for tenant tenant2 (MariaDB values, may not suit PostgreSQL): {'schema_connection_parameters': "serverTimezone=UTC&useLegacyDatetimeCode=false&sessionVariables=time_zone='-00:00'"}
+   total: 16s   next: snapshot both sides, compare.py --report, then sql/quiet_target.sql
+   OK   row counts per table: 282 compared, 0 differences
+   OK   sum of every decimal column: 373 compared, 0 differences
+   OK   every date/time column (count, sum in UTC): 485 compared, 0 differences
+   OK   every TIME column (count, sum): 1 compared, 0 differences
+   OK   every other column (count, sum or checksum by id): 2118 compared, 0 differences
+   OK   trial balance per GL account: 326 compared, 0 differences
+   OK   loan balances: 1430 compared, 0 differences
+   OK   savings balances: 153 compared, 0 differences
+   RESULT: everything matches
+   wrote out/reconciliation.md
+== tenant database fineract_t2
+   1. empty the target, create user datatables   2s
+   2. generate the SeaTunnel job                 0s
+   3. copy with SeaTunnel                        15s
+        Total Read Count          :               84657
+        Total Write Count         :               84657
+        Total Failed Count        :                   0
+   4. reset sequences                            0s
+   5. restore PostgreSQL report SQL              0s
+   6. copy the tenant store settings             0s
+        SET BY HAND for tenant default (MariaDB values, may not suit PostgreSQL): {'schema_connection_parameters': "serverTimezone=UTC&useLegacyDatetimeCode=false&sessionVariables=time_zone='-00:00'"}
+        SET BY HAND for tenant tenant2 (MariaDB values, may not suit PostgreSQL): {'schema_connection_parameters': "serverTimezone=UTC&useLegacyDatetimeCode=false&sessionVariables=time_zone='-00:00'"}
+   total: 17s   next: snapshot both sides, compare.py --report, then sql/quiet_target.sql
+   OK   row counts per table: 282 compared, 0 differences
+   OK   sum of every decimal column: 373 compared, 0 differences
+   OK   every date/time column (count, sum in UTC): 485 compared, 0 differences
+   OK   every TIME column (count, sum): 1 compared, 0 differences
+   OK   every other column (count, sum or checksum by id): 2118 compared, 0 differences
+   OK   trial balance per GL account: 326 compared, 0 differences
+   OK   loan balances: 1430 compared, 0 differences
+   OK   savings balances: 153 compared, 0 differences
+   RESULT: everything matches
+   wrote out/fineract_t2/reconciliation.md
+== tenant store
+   OK   row counts per table: 4 compared, 0 differences
+   OK   sum of every decimal column: 0 compared, 0 differences
+   OK   every date/time column (count, sum in UTC): 5 compared, 0 differences
+   OK   every TIME column (count, sum): 0 compared, 0 differences
+   OK   every other column (count, sum or checksum by id): 38 compared, 0 differences
+   OK   tenants (name, time zone, country, joined): 2 compared, 0 differences
+   OK   tenant connection pool settings: 2 compared, 0 differences
+   OK   OIDC settings per tenant: 0 compared, 0 differences
+   RESULT: everything matches
+   wrote out/reconciliation-tenants.md
+every tenant copied and reconciled: fineract_default fineract_t2
+copy_all_tenants exit 0 in 76s
+0. fresh schema into fineract_pgl         4s
+1. empty it, create user datatables       0s
+2. pgloader (main.load)                   11s
+     Total import time          ✓      84340    18.1 MB          8.755s
+2. pgloader (batch.load)                  1s
+     Total import time          ✓        322    41.4 kB          0.217s
+3. reset sequences, restore report SQL    0s
+total: 16s
+RESULT: everything matches
+== phase 4 04:14:35
+CREATE SCHEMA
+SELECT 0
+UPDATE 0
+ webhooks_turned_off 
+---------------------
+                   0
+(1 row)
+
+ Container poc-fineract-mariadb  Started
+both up after 85s
+  differs: runreports/Obligation Met Loans Summary
+  differs: runreports/Portfolio at Risk
+  differs: runreports/Portfolio at Risk by Branch
+  differs: runreports/Funds Disbursed Between Dates Summary
+  differs: runreports/Funds Disbursed Between Dates Summary by Office
+  differs: runreports/Written-Off Loans
+  differs: runreports/Aging Summary (Arrears in Weeks)
+  differs: runreports/Rescheduled Loans
+  differs: runreports/Active Loans Passed Final Maturity
+  differs: runreports/Active Loans Passed Final Maturity Summary
+  differs: runreports/Active Loans in last installment
+  differs: runreports/Active Loans in last installment Summary
+  differs: runreports/Active Loans by Disbursal Period
+  differs: runreports/Aging Summary (Arrears in Months)
+  differs: runreports/TxnRunningBalances
+  differs: runreports/ClientTrendsByWeek
+  differs: runreports/ClientTrendsByMonth
+  differs: runreports/LoanTrendsByWeek
+  differs: runreports/LoanTrendsByMonth
+  differs: runreports/Dormant Prospects
+  differs: runreports/Happy Birthday
+  differs: runreports/Loan fully repaid
+  differs: runreports/GeneralLedgerReport Table
+details: out/api-compare/details.json
+RESULT: 33 calls answer differently
+compare_api: 86s
+== phase 4 clone tests 04:18:50
+ Container poc-fineract-postgres  Stopped
+CREATE DATABASE
+CREATE DATABASE
+UPDATE 2
+ Container poc-postgres  Running
+OK   new journal entries balance: debits 8100.000000 = credits 8100.000000
+RESULT: the copy takes new work
+OK   Spring Batch ids (instance|execution|step) 51|51|55 -> 63|61|81
+RESULT: 3 checks failed
+DROP DATABASE
+DROP DATABASE
+== phase 4 clone tests, rerun 04:26:11
+CREATE DATABASE
+CREATE DATABASE
+UPDATE 1
+ Container poc-postgres  Running
+RESULT: the copy takes new work
+OK   Update Loan Arrears Ageing: success 
+OK   Update Trial Balance Details: success 
+OK   Loan COB: success 
+OK   Spring Batch ids (instance|execution|step) 51|51|55 -> 54|54|74
+RESULT: jobs run on the copy
+DROP DATABASE
+DROP DATABASE
+== phase 3b 04:27:32
+ Container poc-fineract-mariadb  Started
+MariaDB Fineract up (jobs on)
+5. submit the CDC job                         9s
+6. copy the tables the sync can't follow      12s
+job 1181006644868284417 running; status: curl -s localhost:8080/running-jobs   engine log: tools/apache-seatunnel-3.1.0/logs/
+5. submit the CDC job                         9s
+6. copy the tables the sync can't follow      12s
+job 1181006754394144769 running; status: curl -s localhost:8080/running-jobs   engine log: tools/apache-seatunnel-3.1.0/logs/
+-- pause and resume the default tenant's sync
+job 1181006644868284417: SAVEPOINT_DONE
+job 1181006644868284417 running
+-- kill -9 the engine, wait a minute, resume both
+200012
+200013
+202030
+The CDC sync is already running (job 1181006644868284417).
+The CDC sync is already running (job 1181006754394144769).
+running: ['fineract-cdc-sync-fineract_default', 'fineract-cdc-sync-fineract_t2']
+-- kill -9 the engine (pid 202030) 04:32:33
+engine gone
+resume the CDC job                            9s
+job 1181007884251561985 running
+resume the CDC job                            14s
+job 1181007935354961921 running
+running: ['fineract-cdc-sync-fineract_t2', 'fineract-cdc-sync-fineract_default']
+04:34:08 runs=248 failed=0
+-- window 04:35:27
+04:35:18 runs=309 failed=0
+ Container poc-fineract-mariadb  Stopped
+Fineract stop: 3s
+== cutover fineract_default
+1. no schema change since the start           0s
+2. wait until PostgreSQL has caught up        3s
+3. stop the sync with a savepoint             1s
+     job 1181007884251561985: SAVEPOINT_DONE
+4. copy what changed in the other tables      10s
+     Total Read Count          :                7330
+     Total Write Count         :                7330
+5. large-object tables are still empty        1s
+6. reset sequences                            0s
+7. restore PostgreSQL report SQL              0s
+8. copy the tenant store settings             1s
+9. remove the heartbeat table                 0s
+total: 17s   next: snapshot both sides, compare.py --report, then sql/quiet_target.sql
+== cutover fineract_t2
+1. no schema change since the start           0s
+2. wait until PostgreSQL has caught up        8s
+3. stop the sync with a savepoint             2s
+     job 1181007935354961921: SAVEPOINT_DONE
+4. copy what changed in the other tables      10s
+     Total Read Count          :                7329
+     Total Write Count         :                7329
+5. large-object tables are still empty        1s
+6. reset sequences                            0s
+7. restore PostgreSQL report SQL              0s
+8. copy the tenant store settings             0s
+9. remove the heartbeat table                 1s
+total: 22s   next: snapshot both sides, compare.py --report, then sql/quiet_target.sql
+== reconcile fineract_default
+RESULT: everything matches
+wrote out/reconciliation-cdc.md
+== reconcile fineract_t2
+RESULT: everything matches
+wrote out/fineract_t2/reconciliation-cdc.md
+RESULT: everything matches
+== go-live and rollback 04:36:30
+NOTICE:  schema "migration" already exists, skipping
+NOTICE:  relation "quiet_hooks" already exists, skipping
+ Container poc-fineract-postgres  Started
+-- work on PostgreSQL after go-live
+RESULT: the copy takes new work
+ Container poc-fineract-postgres  Stopped
+1. empty MariaDB schema in fineract_default_rollback72s
+2. checks, datatable DDL, report SQL          
+     case-only duplicates: 96 unique keys with text checked
+     datatables: 4 of 4 taken from fineract_default
+     report SQL: 119 from fineract_default, 0 stock, 0 to rewrite by hand
+3. empty the target, create user datatables   3s
+4. copy with SeaTunnel                        17s
+     Total Read Count          :               96552
+     Total Write Count         :               96552
+     Total Failed Count        :                   0
+4b. copy the tables with a UUID column        1s
+5. Spring Batch's sequence tables             0s
+6. put back the MySQL report SQL              0s
+total: 102s
+RESULT: everything matches
+wrote out/rollback/reconciliation.md
+ Container poc-fineract-mariadb  Started
+-- new work on the rolled-back MariaDB
+RESULT: the copy takes new work
+ Container poc-fineract-mariadb  Stopped
+tenant store back on fineract_default
+== rehearsal done 04:40:45

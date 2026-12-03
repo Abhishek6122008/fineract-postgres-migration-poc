@@ -28,3 +28,6 @@ BEGIN
     WHERE schemaname = 'public'
       AND tablename NOT IN ('databasechangelog', 'databasechangeloglock'));
 END $$;
+
+-- A list of webhooks turned off on an earlier copy (sql/quiet_target.sql) belongs to that copy.
+DROP SCHEMA IF EXISTS migration CASCADE;
