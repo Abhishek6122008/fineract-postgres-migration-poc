@@ -15,16 +15,18 @@
 # KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Check that Fineract can do new work on the copied PostgreSQL database.
+"""Check that Fineract can do new work on the copied PostgreSQL database (or make traffic for a CDC sync).
 
-Creates a client, takes a loan through apply, approve, disburse and a repayment (with journal entries),
-deposits into a savings account, adds a row to a copied datatable, and creates a new datatable with a row.
-Every insert takes its id from a sequence that the copy had to move past the copied ids, so a missed
-sequence shows up as a duplicate key error. Afterwards it checks that the new ids follow the copied ones
-and that debits still equal credits.
+Creates a client and renames it, takes a loan through apply, approve, disburse and a repayment (with
+journal entries), deposits into a savings account, adds two rows to a copied datatable and deletes one,
+and creates a new datatable with a row (deleted again). Every insert takes its id from a sequence that
+the copy had to move past the copied ids, so a missed sequence shows up as a duplicate key error.
+Afterwards it checks that the new ids follow the copied ones and that the new journal entries balance.
 
 Usage: write_test.py [--target https://localhost:8444] [--database fineract_default]
-Run it against the copy only, after compare_api.py (it changes the data).
+Run it against the copy only, after compare_api.py (it changes the data). With --engine mariadb
+--target https://localhost:8443 --no-ddl it is the traffic on MariaDB during a CDC sync: inserts,
+updates and deletes, but no new tables.
 """
 
 import argparse
@@ -43,7 +45,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CTX = ssl._create_unverified_context()
 FMT = {"locale": "en", "dateFormat": "dd MMMM yyyy"}
 TABLES = ["m_client", "m_loan", "m_loan_transaction", "m_savings_account_transaction", "acc_gl_journal_entry",
-          "m_portfolio_command_source", '"m_loan_YGBJQ"']
+          "m_portfolio_command_source", "m_loan_YGBJQ"]
 
 
 def env():
@@ -77,16 +79,26 @@ def main():
     p.add_argument("--database", default="fineract_default")
     p.add_argument("--product", type=int, default=77, help="an active loan product with cash-based accounting")
     p.add_argument("--savings", type=int, default=6, help="an active savings account")
+    p.add_argument("--engine", choices=["postgres", "mariadb"], default="postgres", help="the database behind --target")
+    p.add_argument("--no-ddl", action="store_true", help="don't create a datatable (no schema change)")
     a = p.parse_args()
     e = env()
     api = Api(a.target)
 
-    def pg(sql):
-        return subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={e['POSTGRES_PASSWORD']}", "poc-postgres", "psql",
-                               "-U", "postgres", "-d", a.database, "-Atc", sql],
-                              capture_output=True, text=True, check=True).stdout.split()
+    def rows(sql):
+        if a.engine == "postgres":
+            cmd = ["docker", "exec", "-e", f"PGPASSWORD={e['POSTGRES_PASSWORD']}", "poc-postgres", "psql",
+                   "-U", "postgres", "-d", a.database, "-At", "-F", "\t", "-c", sql]
+        else:
+            cmd = ["docker", "exec", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb", "mariadb",
+                   "-uroot", "-N", "-B", a.database, "-e", sql]
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        return [line.split("\t") for line in out.splitlines() if line]
 
-    before = dict(zip(TABLES, pg(" UNION ALL ".join(f"SELECT COALESCE(MAX(id), 0) FROM {t}" for t in TABLES))))
+    q = (lambda t: f'"{t}"') if a.engine == "postgres" else (lambda t: f"`{t}`")
+    max_ids = lambda: {t: r[0] for t, r in zip(TABLES, rows(
+        " UNION ALL ".join(f"SELECT COALESCE(MAX(id), 0) FROM {q(t)}" for t in TABLES)))}
+    before = max_ids()
     today = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %B %Y")  # the tenant's time zone
     failed = 0
 
@@ -108,6 +120,7 @@ def main():
     if not client:
         sys.exit(1)
     cid = client["clientId"]
+    step("rename the client (an update)", "PUT", f"clients/{cid}", {"firstname": "Renamed", "lastname": "Migration"})
 
     _, t = api.call("GET", f"loans/template?templateType=individual&clientId={cid}&productId={a.product}")
     loan = step("apply for a loan", "POST", "loans", {
@@ -128,39 +141,46 @@ def main():
              {"transactionDate": today, "transactionAmount": 100, "paymentTypeId": 1, **FMT})
         step("add a row to the copied datatable m_loan_YGBJQ", "POST", f"datatables/m_loan_YGBJQ/{lid}", {
             "itsAString": "moved", "itsANumber": 7, "itsABoolean": True, "itsADate": today, "itsADecimal": 1.5,
-            "itsAText": "written on PostgreSQL", "TST_TST_TST_cd_itsADropdown": 36, **FMT})
+            "itsAText": f"written on {a.engine}", "TST_TST_TST_cd_itsADropdown": 36, **FMT})
+        extra = step("add a second row", "POST", f"datatables/m_loan_YGBJQ/{lid}", {"itsAString": "temporary", **FMT})
+        if extra:
+            step("delete the second row (a delete)", "DELETE", f"datatables/m_loan_YGBJQ/{lid}/{extra['resourceId']}")
         # The dropdown column points at code "TST_TST_TST", stored as "tst_tst_tst": MariaDB matches it
         # because it compares text case-insensitively, PostgreSQL doesn't, so the dropdown offers no choices.
         _, dt = api.call("GET", "datatables/m_loan_YGBJQ")
         choices = [c.get("columnValues") for c in dt["columnHeaderData"] if c["columnName"].endswith("_cd_itsADropdown")]
-        print(f"     dropdown choices offered: {choices[0]} (2 on MariaDB, see the README)")
+        print(f"     dropdown choices offered: {len(choices[0])} (2 on MariaDB, none on PostgreSQL, see the README)")
 
     step("deposit 50 into savings account", "POST", f"savingsaccounts/{a.savings}/transactions?command=deposit",
          {"transactionDate": today, "transactionAmount": 50, "paymentTypeId": 1, **FMT})
-    if api.call("GET", "datatables/dt_poc_after_move")[0] == 200:
+    if a.no_ddl:
+        pass
+    elif api.call("GET", "datatables/dt_poc_after_move")[0] == 200:
         print("     dt_poc_after_move exists from an earlier run, reusing it")
-    if api.call("GET", "datatables/dt_poc_after_move")[0] == 200 or step("create a new datatable dt_poc_after_move", "POST", "datatables", {
+    if a.no_ddl:
+        pass
+    elif api.call("GET", "datatables/dt_poc_after_move")[0] == 200 or step("create a new datatable dt_poc_after_move", "POST", "datatables", {
             "datatableName": "dt_poc_after_move", "apptableName": "m_client", "entitySubType": "Person", "multiRow": True,
             "columns": [{"name": "remark", "type": "String", "length": 50, "mandatory": False},
                         {"name": "amount", "type": "Decimal", "mandatory": False}]}):
         step("add a row to it", "POST", f"datatables/dt_poc_after_move/{cid}", {"remark": "ok", "amount": 2.5, "locale": "en"})
-        _, rows = api.call("GET", f"datatables/dt_poc_after_move/{cid}")
-        print(f"     read back: {rows}")
+        _, back = api.call("GET", f"datatables/dt_poc_after_move/{cid}")
+        print(f"     read back: {back}")
         # Remove it again (also tests deleting on PostgreSQL), so a later copy into this database starts clean.
-        for owner in pg("SELECT DISTINCT client_id FROM dt_poc_after_move"):  # this run's and earlier runs'
+        for (owner,) in rows("SELECT DISTINCT client_id FROM dt_poc_after_move"):  # this run's and earlier runs'
             step(f"delete its rows for client {owner}", "DELETE", f"datatables/dt_poc_after_move/{owner}")
         step("delete the new datatable", "DELETE", "datatables/dt_poc_after_move")
 
-    after = dict(zip(TABLES, pg(" UNION ALL ".join(f"SELECT COALESCE(MAX(id), 0) FROM {t}" for t in TABLES))))
+    after = max_ids()
     print("new ids follow the copied ones:")
     for table in TABLES:
         grew = int(after[table]) > int(before[table])
         print(f"     {table:32} {before[table]:>6} -> {after[table]:<6} {'' if grew else '(no new row)'}")
     # Only the new entries: the copied ones are already checked against the source by compare.py
     # (the seeded source itself is 4.22 out of balance on a few EUR loan transactions, and so is the copy).
-    debit, credit = pg(f"SELECT COALESCE(SUM(amount) FILTER (WHERE type_enum = 2), 0), "
-                       f"COALESCE(SUM(amount) FILTER (WHERE type_enum = 1), 0) FROM acc_gl_journal_entry "
-                       f"WHERE id > {before['acc_gl_journal_entry']}")[0].split("|")
+    debit, credit = rows(f"SELECT COALESCE(SUM(CASE WHEN type_enum = 2 THEN amount END), 0), "
+                         f"COALESCE(SUM(CASE WHEN type_enum = 1 THEN amount END), 0) FROM acc_gl_journal_entry "
+                         f"WHERE id > {before['acc_gl_journal_entry']}")[0]
     balanced = debit == credit
     failed += not balanced
     print(f"{'OK  ' if balanced else 'FAIL'} new journal entries balance: debits {debit} = credits {credit}")

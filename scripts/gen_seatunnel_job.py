@@ -47,6 +47,7 @@ def main():
     p.add_argument("--database", default="fineract_default")
     p.add_argument("--out", default="seatunnel/full-copy.conf")
     p.add_argument("--parallelism", type=int, default=2)
+    p.add_argument("--tables", help="file with the tables to copy, one per line (default: all)")
     a = p.parse_args()
     e = env()
 
@@ -57,6 +58,9 @@ def main():
          "WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name"],
         capture_output=True, text=True, check=True).stdout.split()
     candidates = [t for t in tables if t.lower() not in SKIP]
+    if a.tables:
+        wanted = set((ROOT / a.tables).read_text().split())
+        candidates = [t for t in candidates if t in wanted]
 
     # Empty source tables need no copy (the target was emptied before), which also keeps out the
     # tables SeaTunnel can't write: the PostgreSQL schema stores oauth tokens and credit reports as
