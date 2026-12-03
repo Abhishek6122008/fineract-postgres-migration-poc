@@ -20,7 +20,10 @@
 set -a; . ./.env; set +a
 DB=${DB:-fineract_default}
 SEATUNNEL_HOME=${SEATUNNEL_HOME:-tools/apache-seatunnel-3.1.0}
-mkdir -p out
+# Files of one tenant database (generated jobs, lists, logs): out/ for the default tenant, out/<database>/ for
+# the others. Files shared by every tenant (report SQL, engine settings, tenant store) stay in out/.
+OUT=out; [ "$DB" = fineract_default ] || OUT=out/$DB
+mkdir -p "$OUT"
 
 # psql as the superuser (needed for session_replication_role and for dropping leftovers), and as Fineract's account.
 pg() { docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" -e PGOPTIONS="-c client_min_messages=warning" poc-postgres psql -U postgres -d "$DB" -X -q -v ON_ERROR_STOP=1 "$@"; }
@@ -51,15 +54,17 @@ fineract_on_mariadb_stopped() {
 # stops the script if its report isn't on the copy, and reports that keep the source's SQL (written by users,
 # so MySQL SQL that needs rewriting) are listed.
 restore_report_sql() {
+  # (Not again on a re-run after a failure: the file would then hold the PostgreSQL SQL.)
+  [ -n "${KEEP_REPORT_SQL_BEFORE:-}" ] && [ -s "$OUT/report-sql-before-fixup.tsv" ] || \
   pg -c "COPY (SELECT 'report', id, report_name, report_sql FROM stretchy_report UNION ALL
                 SELECT 'parameter', id, parameter_name, parameter_sql FROM stretchy_parameter ORDER BY 1, 2) TO STDOUT" \
-    > out/report-sql-before-fixup.tsv
+    > "$OUT/report-sql-before-fixup.tsv"
   pg < out/pg-report-sql-fixups.sql > /dev/null
   local fixed
   fixed=$(sed -n 's/.*WHERE id = \([0-9]*\) AND report_name = .*/\1/p' out/pg-report-sql-fixups.sql | paste -sd, -)
   pg -Atc "SELECT id || ' ' || report_name FROM stretchy_report WHERE id NOT IN (${fixed:-0}) ORDER BY id" \
-    > out/reports-to-rewrite.txt
-  [ -s out/reports-to-rewrite.txt ] && echo "     $(wc -l < out/reports-to-rewrite.txt) reports keep their MariaDB SQL and need rewriting: out/reports-to-rewrite.txt"
+    > "$OUT/reports-to-rewrite.txt"
+  [ -s "$OUT/reports-to-rewrite.txt" ] && echo "     $(wc -l < "$OUT/reports-to-rewrite.txt") reports keep their MariaDB SQL and need rewriting: $OUT/reports-to-rewrite.txt"
   return 0
 }
 
@@ -89,9 +94,11 @@ start_engine() {
   for _ in $(seq 60); do curl -sf localhost:8080/overview > /dev/null 2>&1 && return 0; sleep 2; done
   echo "the SeaTunnel engine didn't start, see $SEATUNNEL_HOME/logs/" >&2; exit 1
 }
-CDC_JOB_NAME=fineract-cdc-sync
+# One sync per tenant database, each with its own name and its own range of MariaDB replica ids.
+CDC_JOB_NAME=fineract-cdc-sync-$DB
+CDC_SERVER_IDS="$(( 5400 + $(cksum <<< "$DB" | cut -d' ' -f1) % 400 * 10 ))-$(( 5404 + $(cksum <<< "$DB" | cut -d' ' -f1) % 400 * 10 ))"
 # The id of the CDC job that ran last, kept so a resume restores that job and not some other checkpoint.
-CDC_JOB_FILE=out/cdc-job-id
+CDC_JOB_FILE=$OUT/cdc-job-id
 # Id of the running CDC job (empty if none); found by name, since a job restored from a checkpoint gets a new id.
 # Both print nothing (and succeed) when the engine is down or doesn't know the job.
 cdc_running_job() {
@@ -119,7 +126,18 @@ reset_sequences() {
 # Empty the Liquibase-created target and create the user datatables the way Fineract does (owned by its account).
 prepare_target() {
   pg < sql/prepare_target.sql
-  python3 -I scripts/gen_datatables_ddl.py --database "$DB" > /dev/null
-  grep '^DROP TABLE' out/datatables.sql | pg > /dev/null
-  pg_app < out/datatables.sql
+  python3 -I scripts/gen_datatables_ddl.py --database "$DB" --out "$OUT/datatables.sql" > /dev/null
+  grep '^DROP TABLE' "$OUT/datatables.sql" | pg > /dev/null
+  pg_app < "$OUT/datatables.sql"
+}
+
+# An empty Fineract schema on MariaDB in a new database $1 (the release's own Liquibase, with a throw-away
+# tenant store): the target of a rollback, or the stock install that find_edited_reports.sh compares with.
+fresh_mariadb_schema() {
+  local target=$1 store=${1}_tenants_tmp log=${2:-out/liquibase-$1.log}
+  maria -e "CREATE DATABASE \`$target\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+            CREATE DATABASE \`$store\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+  ROLLBACK_TENANT_STORE=$store ROLLBACK_DATABASE=$target docker compose up fineract-mariadb-schema > "$log" 2>&1
+  grep -q 'exited with code 0' "$log" || { echo "FAILED, see $log" >&2; exit 1; }
+  maria -e "DROP DATABASE \`$store\`"
 }

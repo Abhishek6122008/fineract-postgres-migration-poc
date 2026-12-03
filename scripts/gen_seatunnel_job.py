@@ -25,6 +25,7 @@ Tables that must not be copied:
 """
 
 import argparse
+import json
 import subprocess
 from pathlib import Path
 
@@ -42,9 +43,9 @@ def env():
     return vals
 
 
-def check_target_and_list_objects(maria, pg_tables, tables):
+def check_target_and_list_objects(maria, pg_tables, tables, out_dir):
     """Stop if a table to copy has no table on PostgreSQL: SeaTunnel would create it with the wrong types (a
-    custom or backup table, a datatable Fineract doesn't know). Write out/source-objects.txt: the views, routines,
+    custom or backup table, a datatable Fineract doesn't know). Write <out-dir>/source-objects.txt: the views, routines,
     triggers and events on MariaDB, which no copy takes along."""
     target = {t.lower() for t in pg_tables}
     missing = sorted(t for t in tables if t.lower() not in target)
@@ -57,19 +58,22 @@ def check_target_and_list_objects(maria, pg_tables, tables):
                     "UNION ALL SELECT 'trigger', trigger_name FROM information_schema.triggers "
                     "WHERE trigger_schema = DATABASE() "
                     "UNION ALL SELECT 'event', event_name FROM information_schema.events WHERE event_schema = DATABASE();")
-    (ROOT / "out").mkdir(exist_ok=True)
-    (ROOT / "out" / "source-objects.txt").write_text("".join(f"{k}\t{n}\n" for k, n in objects))
+    (ROOT / out_dir).mkdir(parents=True, exist_ok=True)
+    (ROOT / out_dir / "source-objects.txt").write_text("".join(f"{k}\t{n}\n" for k, n in objects))
     if objects:
         print(f"NOTE: {len(objects)} views, routines, triggers or events on MariaDB are not copied "
-              f"(out/source-objects.txt): recreate them on PostgreSQL by hand if they are needed.")
+              f"({out_dir}/source-objects.txt): recreate them on PostgreSQL by hand if they are needed.")
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--database", default="fineract_default")
-    p.add_argument("--out", default="seatunnel/full-copy.conf")
+    p.add_argument("--out", default="out/full-copy.conf")
+    p.add_argument("--out-dir", default="out", help="where source-objects.txt goes")
     p.add_argument("--parallelism", type=int, default=2)
     p.add_argument("--tables", help="file with the tables to copy, one per line (default: all)")
+    p.add_argument("--where", help="JSON file: table -> {where: SQL condition or null, upsert: bool} "
+                                   "(the CDC cutover's follow-up copy, see cdc_followup.py)")
     a = p.parse_args()
     e = env()
 
@@ -94,7 +98,7 @@ def main():
          "-d", a.database, "-Atc",
          "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"],
         capture_output=True, text=True, check=True).stdout.split("\n")) - {""}
-    check_target_and_list_objects(maria, pg_tables, candidates)
+    check_target_and_list_objects(maria, pg_tables, candidates, a.out_dir)
 
     # Empty source tables need no copy (the target was emptied before), which also keeps out the
     # tables SeaTunnel can't write: the PostgreSQL schema stores oauth tokens and credit reports as
@@ -130,12 +134,17 @@ def main():
         t, c, dt = line.split("\t")
         by_table.setdefault(t, []).append((c, dt))
 
+    where = json.loads((ROOT / a.where).read_text()) if a.where else {}
+    upsert = any(w.get("upsert") for w in where.values())
+
     def entry(t):
         columns = by_table[t]
-        if not any(dt == "uuid" for _, dt in columns):
+        cond = (where.get(t) or {}).get("where")
+        if not any(dt == "uuid" for _, dt in columns) and not cond:
             return f'      {{ table_path = "{a.database}.{t}" }}'
         select = ", ".join(f"CAST(`{c}` AS CHAR(36)) AS `{c}`" if dt == "uuid" else f"`{c}`" for c, dt in columns)
-        return f'      {{ table_path = "{a.database}.{t}", query = "SELECT {select} FROM `{t}`" }}'
+        query = f"SELECT {select} FROM `{t}`" + (f" WHERE {cond}" if cond else "")
+        return f'      {{ table_path = "{a.database}.{t}", query = {json.dumps(query)} }}'
 
     table_list = ",\n".join(entry(t) for t in copied)
 
@@ -194,9 +203,10 @@ sink {{
     # Every table exists already: Liquibase created Fineract's, prepare_target created the user datatables the way
     # Fineract does. A missing table is an error, not something for SeaTunnel to create with its own types.
     schema_save_mode = "ERROR_WHEN_SCHEMA_NOT_EXIST"
-    # The target is emptied by sql/prepare_target.sql first.
+    # The target is emptied first (sql/prepare_target.sql, or the follow-up copy's deletes at CDC cutover).
     data_save_mode = "APPEND_DATA"
-    enable_upsert = false
+    # Only the follow-up copy at CDC cutover upserts (rows that changed since they were copied), by primary key.
+    enable_upsert = {"true" if upsert else "false"}
     batch_size = 5000
   }}
 }}

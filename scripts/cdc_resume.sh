@@ -45,8 +45,8 @@ fi
 
 echo "resuming $how"
 t=$(date +%s); step "resume the CDC job"
-"$SEATUNNEL_HOME/bin/seatunnel.sh" --config seatunnel/cdc-sync.conf "${args[@]}" --async \
-  > out/cdc-resume.log 2>&1 || { echo "FAILED, see out/cdc-resume.log"; exit 1; }
+"$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$OUT/cdc-sync.conf" "${args[@]}" --async \
+  > "$OUT/cdc-resume.log" 2>&1 || { echo "FAILED, see $OUT/cdc-resume.log"; exit 1; }
 for _ in $(seq 30); do [ -n "$(cdc_running_job)" ] && break; sleep 2; done
 took "$t"
 [ -n "$(cdc_running_job)" ] || { echo "FAILED: the job didn't start, see $SEATUNNEL_HOME/logs/" >&2; exit 1; }

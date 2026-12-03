@@ -26,11 +26,16 @@ PostgreSQL database and connection row:
   m_tenant_oidc_config       every row (client secrets stay encrypted: the master password must be the same)
 
 It keeps PostgreSQL's host, port, schema name, user and password, which are encrypted with the master
-password and differ on purpose. It stops if a source tenant has no PostgreSQL row: creating a tenant
-database and its connection row is not scripted. It prints the settings that must be set by hand
-(read-only connections, extra JDBC parameters, a separate reporting connection).
+password and differ on purpose. It prints the settings that must be set by hand (read-only connections,
+extra JDBC parameters, a separate reporting connection).
 
-Usage: scripts/copy_tenant_store.py   (Fineract stopped on both sides)
+A source tenant with no PostgreSQL row stops it, unless --create-missing: then it creates the tenant's
+PostgreSQL database (same name as on MariaDB, owned by Fineract's account) and its tenants and connection
+rows, with the server, user and encrypted password of an existing PostgreSQL connection (every tenant
+database on the same server, with the same account). Then run Liquibase once more
+(docker compose up fineract-postgres-schema), which creates the schema in every new tenant database.
+
+Usage: scripts/copy_tenant_store.py [--create-missing]   (Fineract stopped on both sides)
 """
 
 import json
@@ -87,10 +92,42 @@ def json_select(table, cols, extra=""):
     return f"SELECT JSON_OBJECT({pairs}) FROM {table} {extra};"
 
 
+def create_missing(env, src, missing):
+    """Create the PostgreSQL database and tenant store rows of each missing tenant."""
+    template = pg(env, "SELECT schema_server, schema_server_port, schema_username, schema_password, "
+                       "master_password_hash FROM tenant_server_connections ORDER BY id LIMIT 1;").strip()
+    if not template:
+        sys.exit("FAILED: no PostgreSQL connection row to take the server and account from.")
+    server, port, user, password, mph = template.split("|")
+    for r in src:
+        if r["identifier"] not in missing:
+            continue
+        name = r["schema_name"]
+        exists = run(["docker", "exec", "-i", "-e", f"PGPASSWORD={env['POSTGRES_PASSWORD']}", "poc-postgres", "psql",
+                      "-U", "postgres", "-d", "postgres", "-X", "-At"],
+                     f"SELECT 1 FROM pg_database WHERE datname = {lit(name)};").strip()
+        if not exists:
+            run(["docker", "exec", "-i", "-e", f"PGPASSWORD={env['POSTGRES_PASSWORD']}", "poc-postgres", "psql",
+                 "-U", "postgres", "-d", "postgres", "-X", "-q", "-v", "ON_ERROR_STOP=1"],
+                f'CREATE DATABASE "{name}" OWNER "{user}";')
+        cols = ["schema_server", "schema_server_port", "schema_username", "schema_password", "master_password_hash",
+                "schema_name"] + POOL_COLS
+        vals = [server, port, user, password, mph or None, name] + [r[c] for c in POOL_COLS]
+        pg(env, f"""BEGIN;
+WITH c AS (INSERT INTO tenant_server_connections ({', '.join(cols)}) VALUES ({', '.join(lit(v) for v in vals)}) RETURNING id)
+INSERT INTO tenants (identifier, {', '.join(TENANT_COLS)}, oltp_id, report_id)
+SELECT {lit(r['identifier'])}, {', '.join(lit(r[c]) for c in TENANT_COLS)}, id, id FROM c;
+COMMIT;
+""")
+        print(f"created tenant {r['identifier']}: database {name} and its tenant store rows")
+    print("NEXT: run Liquibase for the new tenant databases: docker compose up fineract-postgres-schema")
+
+
 def main():
+    create = "--create-missing" in sys.argv[1:]
     env = load_env()
     src = maria_rows(env, json_select("tenants t JOIN tenant_server_connections c ON c.id = t.oltp_id",
-                                      ["t.identifier", "t.report_id", "t.oltp_id"]
+                                      ["t.identifier", "t.report_id", "t.oltp_id", "c.schema_name"]
                                       + [f"t.{c}" for c in TENANT_COLS] + [f"c.{c}" for c in POOL_COLS + BY_HAND],
                                       "ORDER BY t.identifier"))
     # JSON_OBJECT keys keep the "t."/"c." prefix: drop it.
@@ -99,9 +136,13 @@ def main():
     on_pg = set(pg(env, "SELECT identifier FROM tenants;").split())
 
     missing = [r["identifier"] for r in src if r["identifier"] not in on_pg]
+    if missing and create:
+        create_missing(env, src, set(missing))
+        on_pg = set(pg(env, "SELECT identifier FROM tenants;").split())
+        missing = []
     if missing:
         sys.exit(f"FAILED: tenants {missing} have no row in the PostgreSQL tenant store. Create each tenant's "
-                 f"PostgreSQL database and connection row first (not scripted), then run this again.")
+                 f"PostgreSQL database and connection row first (--create-missing does), then run this again.")
 
     sql = ["BEGIN;"]
     for r in src:

@@ -18,33 +18,46 @@
 #
 # Phase 3b: finish a CDC sync (scripts/cdc_start.sh) in the maintenance window.
 # Every Fineract instance writing to MariaDB must be stopped first; this is the part that needs downtime.
+# Several tenants: DB=<database> scripts/cdc_cutover.sh for each, in the same window.
+# If a step after the savepoint (4 and later) fails: fix the cause, then scripts/cdc_cutover.sh --after-stop,
+# which runs steps 4 to 9 again. Don't resume the sync then.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/lib.sh
 seatunnel_java
 fineract_on_mariadb_stopped
+
+all=$(date +%s)
+if [ "${1:-}" = --after-stop ]; then
+  JOB_ID=$(cat "$CDC_JOB_FILE" 2>/dev/null || true)
+  start_engine
+  [ -n "$JOB_ID" ] && [ "$(job_status "$JOB_ID")" = SAVEPOINT_DONE ] && [ -z "$(cdc_running_job)" ] || {
+    echo "FAILED: --after-stop needs the sync stopped with a savepoint (job ${JOB_ID:-unknown}: $(job_status "${JOB_ID:-0}"))." >&2
+    exit 1; }
+  echo "the sync (job $JOB_ID) stopped with a savepoint before: going on from step 4"
+  KEEP_REPORT_SQL_BEFORE=1
+else
 JOB_ID=$(cdc_running_job)
 [ -n "$JOB_ID" ] || { echo "FAILED: the CDC sync is not running (scripts/cdc_resume.sh starts it again)." >&2; exit 1; }
 
-all=$(date +%s)
 t=$(date +%s); step "1. no schema change since the start"
 # The job only follows the tables and columns that existed when it started: a datatable or column added later
 # isn't copied.
 now=$(maria -e "SELECT registered_table_name FROM x_registered_table" | LC_ALL=C sort)
-was=$(sed -n 's/^CREATE TABLE "\([^"]*\)".*/\1/p' out/datatables.sql | LC_ALL=C sort)
+was=$(sed -n 's/^CREATE TABLE "\([^"]*\)".*/\1/p' "$OUT/datatables.sql" | LC_ALL=C sort)
 if [ "$now" != "$was" ]; then
   echo "FAILED: datatables changed during the sync (now: $(echo $now)); start the sync again." >&2
   exit 1
 fi
-if ! schema_columns | diff -q out/cdc-columns-at-start.tsv - > /dev/null; then
-  echo "FAILED: columns changed during the sync (diff out/cdc-columns-at-start.tsv with the source); start the sync again." >&2
+if ! schema_columns | diff -q "$OUT/cdc-columns-at-start.tsv" - > /dev/null; then
+  echo "FAILED: columns changed during the sync (diff $OUT/cdc-columns-at-start.tsv with the source); start the sync again." >&2
   exit 1
 fi
 took "$t"
 
 t=$(date +%s); step "2. wait until PostgreSQL has caught up"
 # A value written on MariaDB now arrives on PostgreSQL after every change written before it.
-mark="cutover-$(date +%s%N)"
+mark="cutover-$DB-$(date +%s%N)"
 maria -e "UPDATE cdc_heartbeat.cdc_marker SET value = '$mark', written_at = UTC_TIMESTAMP(6) WHERE id = 1"
 for _ in $(seq 600); do
   [ "$(pg -Atc "SELECT value FROM cdc_marker WHERE id = 1")" = "$mark" ] && break
@@ -55,7 +68,7 @@ took "$t"
 
 t=$(date +%s); step "3. stop the sync with a savepoint"
 # The savepoint writes out everything the job has read, then stops it.
-"$SEATUNNEL_HOME/bin/seatunnel.sh" -s "$JOB_ID" > out/cdc-stop.log 2>&1 || { echo "FAILED, see out/cdc-stop.log"; exit 1; }
+"$SEATUNNEL_HOME/bin/seatunnel.sh" -s "$JOB_ID" > "$OUT/cdc-stop.log" 2>&1 || { echo "FAILED, see $OUT/cdc-stop.log"; exit 1; }
 for _ in $(seq 120); do
   case "$(job_status "$JOB_ID")" in SAVEPOINT_DONE|FAILED|FINISHED|CANCELED) break ;; esac
   sleep 1
@@ -64,27 +77,49 @@ took "$t"; status=$(job_status "$JOB_ID"); echo "     job $JOB_ID: $status"
 # Only a savepoint guarantees everything read was written; anything else could leave the sync still writing.
 if [ "$status" != SAVEPOINT_DONE ] || [ -n "$(cdc_running_job)" ]; then
   echo "FAILED: the sync did not stop with a savepoint (status '$status'); nothing was changed on PostgreSQL yet." >&2
-  echo "        See out/cdc-stop.log. Start Fineract on MariaDB again, or resume the sync (scripts/cdc_resume.sh) and retry." >&2
+  echo "        See $OUT/cdc-stop.log. Start Fineract on MariaDB again, or resume the sync (scripts/cdc_resume.sh) and retry." >&2
   exit 1
 fi
-# From here on the sync is stopped. If a later step fails, don't resume the sync: fix the cause and run
-# steps 4 to 9 again by hand (they start from what is on MariaDB, which is stopped).
-
-t=$(date +%s); step "4. copy the tables without a key again"
-if [ -s out/cdc-recopy-tables.txt ]; then
-  pg -c "TRUNCATE $(tr '[:upper:]' '[:lower:]' < out/cdc-recopy-tables.txt | paste -sd, -)"
-  python3 -I scripts/gen_seatunnel_job.py --database "$DB" --tables out/cdc-recopy-tables.txt --out seatunnel/recopy.conf > /dev/null
-  "$SEATUNNEL_HOME/bin/seatunnel.sh" --config seatunnel/recopy.conf > out/cdc-recopy.log 2>&1 \
-    || { echo "FAILED, see out/cdc-recopy.log"; exit 1; }
 fi
-took "$t"
+# From here on the sync is stopped; every step below can be run again (--after-stop).
+
+t=$(date +%s); step "4. copy what changed in the other tables"
+# The tables the sync can't follow were copied at the start; only rows changed since then are copied now
+# (scripts/cdc_followup.py), so this step doesn't grow with the database.
+if [ -s "$OUT/cdc-recopy-tables.txt" ]; then
+  python3 -I scripts/cdc_followup.py plan --database "$DB" --out-dir "$OUT" > "$OUT/cdc-followup.txt"
+  pg < "$OUT/cdc-followup-delete.sql"
+  python3 -I scripts/gen_seatunnel_job.py --database "$DB" --tables "$OUT/cdc-recopy-tables.txt" \
+    --where "$OUT/cdc-followup-where.json" --out "$OUT/recopy.conf" --out-dir "$OUT" > /dev/null
+  JAVA_OPTS="-Duser.timezone=UTC" "$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$OUT/recopy.conf" -m local \
+    > "$OUT/cdc-recopy.log" 2>&1 || { echo "FAILED, see $OUT/cdc-recopy.log"; exit 1; }
+  took "$t"
+  grep -E "Total (Read|Write) Count" "$OUT/cdc-recopy.log" | sed 's/^/     /'
+  # A row deleted on MariaDB after the start isn't seen by the follow-up copy: then copy that table in full.
+  # The lists are read on file descriptor 3: maria and pg run "docker exec -i", which would swallow stdin.
+  while read -r table <&3; do
+    [ -z "$table" ] && continue
+    pt=$table; case "$table" in BATCH_*) pt=$(tr '[:upper:]' '[:lower:]' <<< "$table") ;; esac
+    if [ "$(maria -e "SELECT COUNT(*) FROM \`$table\`")" != "$(pg -Atc "SELECT count(*) FROM \"$pt\"")" ]; then
+      echo "     $table: row counts differ, copying it again in full"
+      echo "$table" > "$OUT/recopy-full.txt"
+      pg -c "TRUNCATE \"$pt\""
+      python3 -I scripts/gen_seatunnel_job.py --database "$DB" --tables "$OUT/recopy-full.txt" \
+        --out "$OUT/recopy-full.conf" --out-dir "$OUT" > /dev/null
+      JAVA_OPTS="-Duser.timezone=UTC" "$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$OUT/recopy-full.conf" -m local \
+        > "$OUT/cdc-recopy-full.log" 2>&1 || { echo "FAILED, see $OUT/cdc-recopy-full.log"; exit 1; }
+    fi
+  done 3< "$OUT/cdc-recopy-tables.txt"
+else
+  took "$t"
+fi
 
 t=$(date +%s); step "5. large-object tables are still empty"
-while read -r table; do
+while read -r table <&3; do
   [ -z "$table" ] && continue
   n=$(maria -e "SELECT COUNT(*) FROM \`$table\`")
   [ "$n" = 0 ] || { echo "FAILED: $table has $n rows, which SeaTunnel can't write to PostgreSQL." >&2; exit 1; }
-done < out/cdc-must-be-empty.txt
+done 3< "$OUT/cdc-must-be-empty.txt"
 took "$t"
 
 t=$(date +%s); step "6. reset sequences"; reset_sequences; took "$t"

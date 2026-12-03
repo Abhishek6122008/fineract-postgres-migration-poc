@@ -22,7 +22,7 @@ cd "$(dirname "$0")/.."
 seatunnel_java
 JOB_ID=$(cdc_running_job)
 [ -n "$JOB_ID" ] || { echo "The CDC sync is not running." >&2; exit 1; }
-"$SEATUNNEL_HOME/bin/seatunnel.sh" -s "$JOB_ID" > out/cdc-pause.log 2>&1 || { echo "FAILED, see out/cdc-pause.log"; exit 1; }
+"$SEATUNNEL_HOME/bin/seatunnel.sh" -s "$JOB_ID" > "$OUT/cdc-pause.log" 2>&1 || { echo "FAILED, see $OUT/cdc-pause.log"; exit 1; }
 for _ in $(seq 120); do
   case "$(job_status "$JOB_ID")" in SAVEPOINT_DONE|FAILED|FINISHED|CANCELED) break ;; esac
   sleep 1
