@@ -18,7 +18,7 @@
 #
 # Phase 3b: start the CDC sync. SeaTunnel copies every table once, then follows MariaDB's binlog and
 # applies each change to PostgreSQL, while Fineract keeps running on MariaDB.
-# Pause:   tools/apache-seatunnel-3.1.0/bin/seatunnel.sh -s <job id>   (stops with a savepoint)
+# Pause:   scripts/cdc_pause.sh   (stops with a savepoint)
 # Resume:  scripts/cdc_resume.sh   (after a pause or a crash, from where it stopped)
 # Finish:  stop Fineract on MariaDB, then scripts/cdc_cutover.sh
 set -euo pipefail
@@ -52,6 +52,7 @@ took "$t"
 
 t=$(date +%s); step "3. generate the CDC job"
 python3 -I scripts/gen_seatunnel_cdc_job.py --database "$DB" > out/cdc-job.txt
+schema_columns > out/cdc-columns-at-start.tsv
 took "$t"
 sed 's/^/     /' out/cdc-job.txt
 
@@ -60,5 +61,8 @@ t=$(date +%s); step "4. start the SeaTunnel engine"; start_engine; took "$t"
 t=$(date +%s); step "5. submit the CDC job"
 "$SEATUNNEL_HOME/bin/seatunnel.sh" --config seatunnel/cdc-sync.conf --async \
   > out/cdc-submit.log 2>&1 || { echo "FAILED, see out/cdc-submit.log"; exit 1; }
+for _ in $(seq 30); do [ -n "$(cdc_running_job)" ] && break; sleep 2; done
 took "$t"
+[ -n "$(cdc_running_job)" ] || { echo "FAILED: the job didn't start, see $SEATUNNEL_HOME/logs/" >&2; exit 1; }
+cdc_running_job > "$CDC_JOB_FILE"
 echo "job $(cdc_running_job) running; status: curl -s localhost:8080/running-jobs   engine log: $SEATUNNEL_HOME/logs/"

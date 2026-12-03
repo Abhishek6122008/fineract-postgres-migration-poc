@@ -28,6 +28,10 @@ OUT=out/pg-report-sql-fixups.sql
 mkdir -p out
 q() { docker exec -e PGPASSWORD="$POSTGRES_PASSWORD" poc-postgres psql -U postgres -d "$DB" -X -q -At -v ON_ERROR_STOP=1 -c "$1"; }
 
+# The DO blocks are quoted with $fixup$, which the SQL itself must not contain.
+if [ "$(q "SELECT count(*) FROM stretchy_report WHERE report_sql LIKE '%\$fixup\$%'")" != 0 ]; then
+  echo "FAILED: a report's SQL contains \$fixup\$" >&2; exit 1
+fi
 # A fresh install has no clients; after a copy it has MariaDB's rows, and MySQL SQL would be saved.
 if [ "$(q 'SELECT count(*) FROM m_client')" != 0 ]; then
   echo "FAILED: $DB already holds copied data. Run this on the fresh target, before any copy." >&2
@@ -36,8 +40,9 @@ fi
 {
   echo "-- PostgreSQL SQL of the reports and report parameters that Liquibase seeds, taken from a fresh PostgreSQL install of the same release."
   echo "-- Applied after the copy, because the copied rows carry MariaDB/MySQL SQL."
-  q "SELECT format('UPDATE stretchy_report SET report_sql = %L WHERE id = %s AND report_name = %L;', report_sql, id, report_name) FROM stretchy_report ORDER BY id"
-  q "SELECT format('UPDATE stretchy_parameter SET parameter_sql = %L WHERE id = %s AND parameter_name = %L;', parameter_sql, id, parameter_name) FROM stretchy_parameter ORDER BY id"
+  echo "-- Each UPDATE stops the script (ON_ERROR_STOP) if its report or parameter isn't on the copy with the same id and name."
+  q "SELECT format(E'DO \$fixup\$ BEGIN UPDATE stretchy_report SET report_sql = %L WHERE id = %s AND report_name = %L;\nIF NOT FOUND THEN RAISE EXCEPTION USING MESSAGE = %L; END IF; END \$fixup\$;', report_sql, id, report_name, format('report %s (%s) is not on the copy', id, report_name)) FROM stretchy_report ORDER BY id"
+  q "SELECT format(E'DO \$fixup\$ BEGIN UPDATE stretchy_parameter SET parameter_sql = %L WHERE id = %s AND parameter_name = %L;\nIF NOT FOUND THEN RAISE EXCEPTION USING MESSAGE = %L; END IF; END \$fixup\$;', parameter_sql, id, parameter_name, format('report parameter %s (%s) is not on the copy', id, parameter_name)) FROM stretchy_parameter ORDER BY id"
 } > "$OUT.tmp"
 mv "$OUT.tmp" "$OUT"
-echo "wrote $OUT: $(grep -c '^UPDATE stretchy_report' "$OUT") reports, $(grep -c '^UPDATE stretchy_parameter' "$OUT") parameters"
+echo "wrote $OUT: $(grep -c '^DO \$fixup\$ BEGIN UPDATE stretchy_report' "$OUT") reports, $(grep -c '^DO \$fixup\$ BEGIN UPDATE stretchy_parameter' "$OUT") parameters"

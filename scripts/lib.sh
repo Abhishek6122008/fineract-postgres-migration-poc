@@ -34,6 +34,33 @@ fineract_on_mariadb_stopped() {
     echo "Fineract is still running on MariaDB: stop it first (docker compose stop fineract-mariadb)." >&2
     exit 1
   fi
+  # Any other session on the Fineract databases (another Fineract node, a batch worker, a report tool) could
+  # still write. The CDC sync's own account is expected.
+  local others
+  others=$(maria -e "SELECT COUNT(*) FROM information_schema.processlist WHERE id <> CONNECTION_ID()
+    AND user NOT IN ('seatunnel_cdc', 'system user', 'event_scheduler') AND db IN ('$DB', 'fineract_tenants')")
+  if [ "$others" != 0 ]; then
+    echo "FAILED: $others other sessions are connected to $DB or fineract_tenants (a Fineract node, a batch worker or a tool): stop them first." >&2
+    maria -e "SELECT id, user, host, db, command, time FROM information_schema.processlist WHERE id <> CONNECTION_ID()
+      AND user NOT IN ('seatunnel_cdc', 'system user', 'event_scheduler') AND db IN ('$DB', 'fineract_tenants')" >&2
+    exit 1
+  fi
+}
+
+# The seeded reports' PostgreSQL SQL (scripts/save_report_sql.sh). What it replaces is saved first, each UPDATE
+# stops the script if its report isn't on the copy, and reports that keep the source's SQL (written by users,
+# so MySQL SQL that needs rewriting) are listed.
+restore_report_sql() {
+  pg -c "COPY (SELECT 'report', id, report_name, report_sql FROM stretchy_report UNION ALL
+                SELECT 'parameter', id, parameter_name, parameter_sql FROM stretchy_parameter ORDER BY 1, 2) TO STDOUT" \
+    > out/report-sql-before-fixup.tsv
+  pg < out/pg-report-sql-fixups.sql > /dev/null
+  local fixed
+  fixed=$(sed -n 's/.*WHERE id = \([0-9]*\) AND report_name = .*/\1/p' out/pg-report-sql-fixups.sql | paste -sd, -)
+  pg -Atc "SELECT id || ' ' || report_name FROM stretchy_report WHERE id NOT IN (${fixed:-0}) ORDER BY id" \
+    > out/reports-to-rewrite.txt
+  [ -s out/reports-to-rewrite.txt ] && echo "     $(wc -l < out/reports-to-rewrite.txt) reports keep their MariaDB SQL and need rewriting: out/reports-to-rewrite.txt"
+  return 0
 }
 
 # SeaTunnel 3.1.0's engine needs Java 17 or 21 (Java 23 and later drop Subject.getSubject, which it uses).
@@ -43,10 +70,11 @@ seatunnel_java() {
   [ -n "$JAVA_HOME" ] && export PATH="$JAVA_HOME/bin:$PATH"
   local major
   major=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java.specification.version = //p')
-  if [ -z "$major" ] || [ "$major" -gt 21 ]; then
-    echo "SeaTunnel 3.1.0 needs Java 17 or 21, found '${major:-none}': set SEATUNNEL_JAVA_HOME in .env." >&2
-    exit 1
-  fi
+  case "$major" in
+    17|21) ;;
+    *) echo "SeaTunnel 3.1.0 is tested here on Java 17 and 21, found '${major:-none}': set SEATUNNEL_JAVA_HOME in .env." >&2
+       exit 1 ;;
+  esac
   # Engine settings with checkpoints on durable disk (see seatunnel/engine.yaml.template).
   mkdir -p data/seatunnel/checkpoints
   sed "s|@CHECKPOINT_DIR@|$PWD/data/seatunnel/checkpoints|" seatunnel/engine.yaml.template > out/seatunnel-engine.yaml
@@ -62,12 +90,19 @@ start_engine() {
   echo "the SeaTunnel engine didn't start, see $SEATUNNEL_HOME/logs/" >&2; exit 1
 }
 CDC_JOB_NAME=fineract-cdc-sync
+# The id of the CDC job that ran last, kept so a resume restores that job and not some other checkpoint.
+CDC_JOB_FILE=out/cdc-job-id
 # Id of the running CDC job (empty if none); found by name, since a job restored from a checkpoint gets a new id.
 # Both print nothing (and succeed) when the engine is down or doesn't know the job.
 cdc_running_job() {
   { curl -sf localhost:8080/running-jobs 2>/dev/null || echo '[]'; } | python3 -c \
     'import json, sys; print(next((j["jobId"] for j in json.load(sys.stdin) if j.get("jobName") == sys.argv[1]), ""))' \
     "$CDC_JOB_NAME"
+}
+# Every column of the Fineract database, to notice a schema change during the CDC sync.
+schema_columns() {
+  maria -e "SELECT table_name, column_name, column_type, is_nullable FROM information_schema.columns
+    WHERE table_schema = DATABASE()" | LC_ALL=C sort
 }
 job_status() {
   { curl -sf "localhost:8080/job-info/$1" 2>/dev/null || echo '{}'; } | python3 -c \

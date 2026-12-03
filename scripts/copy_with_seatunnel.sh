@@ -36,5 +36,7 @@ took "$t"
 grep -E "Total (Read|Write|Failed) Count" "$LOG" | sed 's/^/     /'
 
 t=$(date +%s); step "4. reset sequences"; reset_sequences; took "$t"
-t=$(date +%s); step "5. restore PostgreSQL report SQL"; pg < out/pg-report-sql-fixups.sql > /dev/null; took "$t"
-echo "total: $(took "$all")"
+t=$(date +%s); step "5. restore PostgreSQL report SQL"; restore_report_sql; took "$t"
+t=$(date +%s); step "6. copy the tenant store settings"; python3 -I scripts/copy_tenant_store.py > out/tenant-store.log; took "$t"
+grep -v '^copied' out/tenant-store.log | sed 's/^/     /' || true
+echo "total: $(took "$all")   next: snapshot both sides, compare.py --report, then sql/quiet_target.sql"
