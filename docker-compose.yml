@@ -113,6 +113,52 @@ services:
       FINERACT_DEFAULT_TENANTDB_UID: root
       FINERACT_DEFAULT_TENANTDB_PWD: ${MARIADB_ROOT_PASSWORD}
 
+  # MySQL as the source instead of MariaDB (docker compose --profile mysql ...; the scripts with
+  # SOURCE_ENGINE=mysql). Same release jar; MySQL Connector/J is GPL, so users download it themselves.
+  mysql:
+    profiles: [mysql]
+    image: mysql:8.4
+    container_name: poc-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD}
+    volumes:
+      - ./config/mysql/conf.d/server_collation.cnf:/etc/mysql/conf.d/server_collation.cnf:ro
+      - ./config/mysql/conf.d/binlog.cnf:/etc/mysql/conf.d/binlog.cnf:ro
+      - ./config/mysql/initdb:/docker-entrypoint-initdb.d:ro
+      - ./data/mysql:/var/lib/mysql
+    ports:
+      - "127.0.0.1:3307:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$${MYSQL_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  fineract-mysql:
+    <<: *fineract
+    profiles: [mysql]
+    container_name: poc-fineract-mysql
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - ./downloads/fineract-provider-${FINERACT_VERSION}.jar:/app/fineract-provider.jar:ro
+      - ./downloads/mysql-connector-j-${MYSQL_DRIVER_VERSION:-9.7.0}.jar:/app/plugins/mysql-connector-j.jar:ro
+    environment:
+      <<: *fineract-env
+      FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: com.mysql.cj.jdbc.Driver
+      FINERACT_HIKARI_JDBC_URL: jdbc:mysql://mysql:3306/fineract_tenants
+      FINERACT_HIKARI_USERNAME: root
+      FINERACT_HIKARI_PASSWORD: ${MARIADB_ROOT_PASSWORD}
+      FINERACT_DEFAULT_TENANTDB_HOSTNAME: mysql
+      FINERACT_DEFAULT_TENANTDB_PORT: "3306"
+      FINERACT_DEFAULT_TENANTDB_UID: root
+      FINERACT_DEFAULT_TENANTDB_PWD: ${MARIADB_ROOT_PASSWORD}
+      FINERACT_MODE_BATCH_MANAGER_ENABLED: ${MYSQL_JOBS:-true}
+      FINERACT_MODE_BATCH_WORKER_ENABLED: ${MYSQL_JOBS:-true}
+    ports:
+      - "127.0.0.1:8447:8443"
+
   postgres:
     image: postgres:18.3
     container_name: poc-postgres

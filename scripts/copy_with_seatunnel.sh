@@ -30,11 +30,13 @@ t=$(date +%s); step "1. empty the target, create user datatables"; prepare_targe
 t=$(date +%s); step "2. generate the SeaTunnel job"; python3 -I scripts/gen_seatunnel_job.py --database "$DB" --out "$OUT/full-copy.conf" --out-dir "$OUT" > /dev/null; took "$t"
 
 t=$(date +%s); step "3. copy with SeaTunnel"
+boolean_cast_on
 JAVA_OPTS="-Duser.timezone=UTC" "$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$OUT/full-copy.conf" -m local > "$LOG" 2>&1 \
   || { echo "FAILED, see $LOG"; exit 1; }
 took "$t"
 grep -E "Total (Read|Write|Failed) Count" "$LOG" | sed 's/^/     /'
 
+boolean_cast_off
 t=$(date +%s); step "4. reset sequences"; reset_sequences; took "$t"
 t=$(date +%s); step "5. restore PostgreSQL report SQL"; restore_report_sql; took "$t"
 t=$(date +%s); step "6. copy the tenant store settings"; python3 -I scripts/copy_tenant_store.py > out/tenant-store.log; took "$t"

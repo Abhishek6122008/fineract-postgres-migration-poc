@@ -1,8 +1,9 @@
-# Fineract MariaDB → PostgreSQL migration POC
+# Fineract MariaDB/MySQL → PostgreSQL migration POC
 
 A proof of concept for [FSIP-9](https://cwiki.apache.org/confluence/spaces/FINERACT/pages/406622736/FSIP-9+Standardize+on+PostgreSQL):
-copying an Apache Fineract database from MariaDB to PostgreSQL offline, in a maintenance window,
-with Apache SeaTunnel (and pgloader for comparison), and proving the copy is complete with a reconciliation report.
+copying an Apache Fineract database from MariaDB or MySQL to PostgreSQL, offline in a maintenance window or with
+a CDC sync, with Apache SeaTunnel (and pgloader for comparison), and proving the copy is complete with a
+reconciliation report. Most of this README uses MariaDB; "MySQL as the source" near the end gives the differences.
 
 Discussion: the dev@fineract.apache.org thread "[Discuss] FSIP-9: Standardize on PostgreSQL (Next steps) zero downtime migrations".
 
@@ -23,6 +24,14 @@ Discussion: the dev@fineract.apache.org thread "[Discuss] FSIP-9: Standardize on
   other schemas and fixes (see phase 4, reports): measure again for the release being moved.
 - The compose file is a test harness, not a production setup: Fineract connects to MariaDB as `root` and runs
   with the `test` Spring profile on both sides (the seeding needs it). Don't copy these settings.
+
+## Licences
+
+Everything the POC ships or tells users to run is Category A (Apache-compatible): Apache SeaTunnel and Apache
+Fineract (Apache 2.0), the PostgreSQL JDBC driver (BSD), pgloader (PostgreSQL licence, comparison only) and these
+scripts. No JDBC driver for MariaDB or MySQL is Category A, so, as for running Fineract itself on MariaDB or MySQL
+(see Fineract's README), users download one: SeaTunnel's MySQL connectors need MySQL Connector/J (GPL with the
+FOSS exception), and Fineract on MariaDB needs MariaDB Connector/J (LGPL). Neither is in this repository.
 
 ## Precautions
 
@@ -574,3 +583,41 @@ Everything above, run once more from a fresh PostgreSQL in the README's order, w
 It found two problems, both fixed: the clone command in phase 4 pointed every tenant at the clone (now only the
 default tenant's row), and the list of webhooks turned off on the copy was kept from an earlier copy (now
 dropped when the target is emptied, and topped up when the switch-off runs again).
+
+## MySQL as the source (2026-12-04)
+
+The same scripts with `SOURCE_ENGINE=mysql`: MySQL 8.4 (`mysql:8.4`, the version Fineract's own
+`docker-compose-mysql.yml` starts) and Fineract 1.16.1 on it run with `docker compose --profile mysql`, on
+ports 3307 and 8447. Seeded with the same integration tests as MariaDB (372 tests, 0 failures, 17 min:
+`BACKEND_PORT=8447` before the Gradle command in phase 1).
+
+```sh
+export SOURCE_ENGINE=mysql
+docker compose --profile mysql up -d mysql fineract-mysql
+./scripts/copy_all_tenants.sh                                    # offline copy, reconciled
+TRAFFIC_ARGS="--savings 85 --datatable m_loan_6LM41" ./scripts/traffic.sh > out/traffic.log &   # ids of this seed
+./scripts/cdc_start.sh ... ./scripts/cdc_cutover.sh             # as in phase 3b
+```
+
+| | Result |
+|---|---|
+| Offline copy (25,342 rows) | 12 s; everything matches, every column included |
+| Fineract on the copy (`compare_api.py --source https://localhost:8447`, 1,132 calls) | all client, group, loan, savings, share and datatable data the same; the reports as below |
+| CDC with Fineract on MySQL (jobs on, 242 rounds of traffic, no failures), a pause and resume, cutover | cutover 16 s, the follow-up copy 22 rows; everything matches |
+
+What is different from MariaDB:
+
+1. **Booleans.** MySQL 8 declares Fineract's boolean columns as plain `TINYINT` (MariaDB: `TINYINT(1)`, which the
+   driver reads as a boolean), so SeaTunnel sends them as numbers and PostgreSQL refused them. While copying,
+   `sql/mysql_boolean_cast.sql` adds a cast from smallint to boolean through text (0 and 1 become false and true, any
+   other value fails); the copy scripts drop it again (at cutover for CDC).
+2. **`m_command.command_id` is `CHAR(36)`** on MySQL, not a UUID type, so CDC follows `m_command` like any other
+   table; only the three tables without a key are copied at the start and caught up at cutover.
+3. **MySQL 8.4 works with SeaTunnel's MySQL-CDC source**, although its documentation lists MySQL 5.5 to 8.0
+   (the first copy, the binlog phase, a savepoint pause and resume were tested; GTIDs were not).
+4. **Reports that fail on MySQL itself**, not on the copy: 12 seeded reports fail on Fineract 1.16.1 on MySQL 8.4 and
+   work on PostgreSQL: three under MySQL 8's `ONLY_FULL_GROUP_BY` (Loans Awaiting Disbursal Summary by Month,
+   Obligation Met Loans Summary, Active Loans in last installment Summary; FINERACT-2976 fixes them on develop) and
+   nine SMS-type reports (`ONLY_FULL_GROUP_BY`, a missing `m_loan_paid_in_advance` view, a syntax error).
+5. **Not done for MySQL**: the rollback after go-live and the edited-report check build on a stock MariaDB install;
+   they stop with a message when `SOURCE_ENGINE=mysql`.

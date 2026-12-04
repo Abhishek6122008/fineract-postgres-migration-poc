@@ -28,6 +28,11 @@ import argparse
 import json
 import subprocess
 from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from snapshot import SOURCE_CLIENT, SOURCE_CONTAINER, SOURCE_PORT  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SKIP = {"databasechangelog", "databasechangeloglock",
@@ -78,7 +83,7 @@ def main():
     e = env()
 
     tables = subprocess.run(
-        ["docker", "exec", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb", "mariadb", "-uroot",
+        ["docker", "exec", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", SOURCE_CONTAINER, SOURCE_CLIENT, "-uroot",
          "-N", "-B", a.database, "-e",
          "SELECT table_name FROM information_schema.tables "
          "WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name"],
@@ -89,8 +94,8 @@ def main():
         candidates = [t for t in candidates if t in wanted]
 
     def maria(sql):
-        out = subprocess.run(["docker", "exec", "-i", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb",
-                              "mariadb", "-uroot", "-N", "-B", a.database], input=sql, capture_output=True, text=True,
+        out = subprocess.run(["docker", "exec", "-i", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", SOURCE_CONTAINER,
+                              SOURCE_CLIENT, "-uroot", "-N", "-B", a.database], input=sql, capture_output=True, text=True,
                              check=True).stdout
         return [line.split("\t") for line in out.splitlines() if line]
     pg_tables = set(subprocess.run(
@@ -106,7 +111,7 @@ def main():
     exists = " UNION ALL ".join(f"SELECT '{t}', EXISTS(SELECT 1 FROM `{t}`)" for t in candidates)
     non_empty = {
         line.split("\t")[0] for line in subprocess.run(
-            ["docker", "exec", "-i", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb", "mariadb",
+            ["docker", "exec", "-i", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", SOURCE_CONTAINER, SOURCE_CLIENT,
              "-uroot", "-N", "-B", a.database], input=exists + ";", capture_output=True, text=True,
             check=True).stdout.splitlines() if line.endswith("\t1")}
     copied = [t for t in candidates if t in non_empty]
@@ -124,7 +129,7 @@ def main():
     # so such tables are read with a query that returns the UUID as text; PostgreSQL casts it back
     # into its uuid column (stringtype=unspecified on the sink).
     cols = subprocess.run(
-        ["docker", "exec", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb", "mariadb", "-uroot",
+        ["docker", "exec", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", SOURCE_CONTAINER, SOURCE_CLIENT, "-uroot",
          "-N", "-B", a.database, "-e",
          "SELECT table_name, column_name, data_type FROM information_schema.columns "
          "WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position"],
@@ -159,7 +164,7 @@ source {{
     plugin_output = "mariadb"
     # SeaTunnel's JDBC connector has no MariaDB dialect. Its MySQL dialect needs MySQL Connector/J
     # (it uses com.mysql.cj classes and a streaming fetch size the MariaDB driver rejects).
-    url = "jdbc:mysql://localhost:3306/{a.database}"
+    url = "jdbc:mysql://localhost:{SOURCE_PORT}/{a.database}"
     driver = "com.mysql.cj.jdbc.Driver"
     username = "root"
     password = "{e['MARIADB_ROOT_PASSWORD']}"

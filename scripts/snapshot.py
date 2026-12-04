@@ -37,6 +37,7 @@ tenant_connections.tsv (pool settings only, no host, user or password) and oidc.
 
 Usage:
   snapshot.py --engine mariadb  --container poc-mariadb  --database fineract_default --out out/before
+  snapshot.py --engine mysql    --container poc-mysql    --database fineract_default --out out/before
   snapshot.py --engine postgres --container poc-postgres --database fineract_default --out out/after
 """
 
@@ -50,6 +51,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# The source database: MariaDB (default) or MySQL, chosen with SOURCE_ENGINE (scripts/lib.sh sets it for the
+# shell scripts). Both are queried with the same SQL; only the container, client and port differ.
+SOURCE_ENGINE = os.environ.get("SOURCE_ENGINE", "mariadb")
+SOURCE_CONTAINER, SOURCE_CLIENT, SOURCE_PORT = {
+    "mariadb": ("poc-mariadb", "mariadb", "3306"), "mysql": ("poc-mysql", "mysql", "3307")}[SOURCE_ENGINE]
+
 
 def load_env():
     env = {}
@@ -62,8 +69,8 @@ def load_env():
 
 
 class Db:
-    def __init__(self, engine, container, database, user, password):
-        self.engine, self.container, self.database = engine, container, database
+    def __init__(self, engine, container, database, user, password, client="mariadb"):
+        self.engine, self.container, self.database, self.client = engine, container, database, client
         self.user, self.password = user, password
 
     def quote(self, name):
@@ -77,7 +84,7 @@ class Db:
         sql = ("SET time_zone = '+00:00';\n" if self.engine == "mariadb" else "SET TIME ZONE 'UTC';\n") + sql
         if self.engine == "mariadb":
             cmd = ["docker", "exec", "-i", "-e", f"MYSQL_PWD={self.password}", self.container,
-                   "mariadb", f"-u{self.user}", "-B", "-N", self.database]
+                   self.client, f"-u{self.user}", "-B", "-N", self.database]
             null = "NULL"
         else:
             cmd = ["docker", "exec", "-i", "-e", f"PGPASSWORD={self.password}", self.container,
@@ -207,7 +214,7 @@ def write_tenant_store(db, out):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--engine", choices=["mariadb", "postgres"], required=True)
+    p.add_argument("--engine", choices=["mariadb", "mysql", "postgres"], required=True)
     p.add_argument("--container", required=True)
     p.add_argument("--database", required=True)
     p.add_argument("--user")
@@ -217,8 +224,9 @@ def main():
     a = p.parse_args()
 
     env = load_env()
-    if a.engine == "mariadb":
-        db = Db("mariadb", a.container, a.database, a.user or "root", env["MARIADB_ROOT_PASSWORD"])
+    if a.engine in ("mariadb", "mysql"):  # same SQL; MySQL is queried with its own client
+        db = Db("mariadb", a.container, a.database, a.user or "root", env["MARIADB_ROOT_PASSWORD"],
+                client="mysql" if a.engine == "mysql" else "mariadb")
     else:
         db = Db("postgres", a.container, a.database, a.user or "postgres", env["POSTGRES_PASSWORD"])
 

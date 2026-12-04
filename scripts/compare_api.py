@@ -42,6 +42,10 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from snapshot import SOURCE_CLIENT, SOURCE_CONTAINER, SOURCE_PORT  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 API = "/fineract-provider/api/v1/"
 CTX = ssl._create_unverified_context()  # the POC instances use Fineract's self-signed certificate
@@ -65,8 +69,8 @@ def env():
 
 
 def maria(e, sql):
-    out = subprocess.run(["docker", "exec", "-i", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb",
-                          "mariadb", "-uroot", "-N", "-B", "fineract_default"],
+    out = subprocess.run(["docker", "exec", "-i", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", SOURCE_CONTAINER,
+                          SOURCE_CLIENT, "-uroot", "-N", "-B", "fineract_default"],
                          input=sql, capture_output=True, text=True, check=True).stdout
     return [line.split("\t") for line in out.splitlines() if line]
 
