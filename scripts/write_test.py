@@ -41,11 +41,15 @@ import urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from snapshot import SOURCE_CLIENT, SOURCE_CONTAINER, SOURCE_PORT  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 CTX = ssl._create_unverified_context()
 FMT = {"locale": "en", "dateFormat": "dd MMMM yyyy"}
 TABLES = ["m_client", "m_loan", "m_loan_transaction", "m_savings_account_transaction", "acc_gl_journal_entry",
-          "m_portfolio_command_source", "m_loan_YGBJQ"]
+          "m_portfolio_command_source"]
 
 
 def env():
@@ -79,8 +83,11 @@ def main():
     p.add_argument("--database", default="fineract_default")
     p.add_argument("--product", type=int, default=77, help="an active loan product with cash-based accounting")
     p.add_argument("--savings", type=int, default=6, help="an active savings account")
-    p.add_argument("--engine", choices=["postgres", "mariadb"], default="postgres", help="the database behind --target")
+    p.add_argument("--engine", choices=["postgres", "mariadb", "mysql"], default="postgres",
+                   help="the database behind --target (mariadb and mysql: the source, see SOURCE_ENGINE)")
     p.add_argument("--no-ddl", action="store_true", help="don't create a datatable (no schema change)")
+    p.add_argument("--datatable", default="m_loan_YGBJQ",
+                   help="a copied multi-row loan datatable with a varchar column itsAString (the seed's)")
     a = p.parse_args()
     e = env()
     api = Api(a.target)
@@ -90,14 +97,15 @@ def main():
             cmd = ["docker", "exec", "-e", f"PGPASSWORD={e['POSTGRES_PASSWORD']}", "poc-postgres", "psql",
                    "-U", "postgres", "-d", a.database, "-At", "-F", "\t", "-c", sql]
         else:
-            cmd = ["docker", "exec", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb", "mariadb",
+            cmd = ["docker", "exec", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", SOURCE_CONTAINER, SOURCE_CLIENT,
                    "-uroot", "-N", "-B", a.database, "-e", sql]
         out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
         return [line.split("\t") for line in out.splitlines() if line]
 
     q = (lambda t: f'"{t}"') if a.engine == "postgres" else (lambda t: f"`{t}`")
-    max_ids = lambda: {t: r[0] for t, r in zip(TABLES, rows(
-        " UNION ALL ".join(f"SELECT COALESCE(MAX(id), 0) FROM {q(t)}" for t in TABLES)))}
+    tables = TABLES + [a.datatable]
+    max_ids = lambda: {t: r[0] for t, r in zip(tables, rows(
+        " UNION ALL ".join(f"SELECT COALESCE(MAX(id), 0) FROM {q(t)}" for t in tables)))}
     before = max_ids()
     today = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %B %Y")  # the tenant's time zone
     failed = 0
@@ -139,15 +147,19 @@ def main():
              {"actualDisbursementDate": today, "transactionAmount": t["principal"], "paymentTypeId": 1, **FMT})
         step("repay 100", "POST", f"loans/{lid}/transactions?command=repayment",
              {"transactionDate": today, "transactionAmount": 100, "paymentTypeId": 1, **FMT})
-        step("add a row to the copied datatable m_loan_YGBJQ", "POST", f"datatables/m_loan_YGBJQ/{lid}", {
+        # The dropdown takes a code value id: one the datatable offers, else the id this seed's code has (36).
+        _, dt = api.call("GET", f"datatables/{a.datatable}")
+        offered = [v["id"] for c in dt["columnHeaderData"] if c["columnName"].endswith("_cd_itsADropdown")
+                   for v in (c.get("columnValues") or [])]
+        step(f"add a row to the copied datatable {a.datatable}", "POST", f"datatables/{a.datatable}/{lid}", {
             "itsAString": "moved", "itsANumber": 7, "itsABoolean": True, "itsADate": today, "itsADecimal": 1.5,
-            "itsAText": f"written on {a.engine}", "TST_TST_TST_cd_itsADropdown": 36, **FMT})
-        extra = step("add a second row", "POST", f"datatables/m_loan_YGBJQ/{lid}", {"itsAString": "temporary", **FMT})
+            "itsAText": f"written on {a.engine}", "TST_TST_TST_cd_itsADropdown": offered[0] if offered else 36, **FMT})
+        extra = step("add a second row", "POST", f"datatables/{a.datatable}/{lid}", {"itsAString": "temporary", **FMT})
         if extra:
-            step("delete the second row (a delete)", "DELETE", f"datatables/m_loan_YGBJQ/{lid}/{extra['resourceId']}")
+            step("delete the second row (a delete)", "DELETE", f"datatables/{a.datatable}/{lid}/{extra['resourceId']}")
         # The dropdown column points at code "TST_TST_TST", stored as "tst_tst_tst": MariaDB matches it
         # because it compares text case-insensitively, PostgreSQL doesn't, so the dropdown offers no choices.
-        _, dt = api.call("GET", "datatables/m_loan_YGBJQ")
+        _, dt = api.call("GET", f"datatables/{a.datatable}")
         choices = [c.get("columnValues") for c in dt["columnHeaderData"] if c["columnName"].endswith("_cd_itsADropdown")]
         print(f"     dropdown choices offered: {len(choices[0])} (2 on MariaDB, none on PostgreSQL, see the README)")
 
@@ -173,7 +185,7 @@ def main():
 
     after = max_ids()
     print("new ids follow the copied ones:")
-    for table in TABLES:
+    for table in tables:
         grew = int(after[table]) > int(before[table])
         print(f"     {table:32} {before[table]:>6} -> {after[table]:<6} {'' if grew else '(no new row)'}")
     # Only the new entries: the copied ones are already checked against the source by compare.py

@@ -23,6 +23,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/lib.sh
+[ "$SOURCE_ENGINE" = mariadb ] || { echo "The stock install is built on MariaDB only (not scripted for MySQL)." >&2; exit 1; }
 STOCK=fineract_stock
 [ -n "$(maria -e "SHOW DATABASES LIKE '$STOCK'")" ] || { step "stock MariaDB install ($STOCK)"; fresh_mariadb_schema "$STOCK"; echo done; }
 

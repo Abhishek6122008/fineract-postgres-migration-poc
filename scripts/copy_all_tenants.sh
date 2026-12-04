@@ -44,7 +44,7 @@ databases=$(DB=fineract_tenants maria -e "SELECT c.schema_name FROM tenants t JO
 for db in $databases; do
   out=out; [ "$db" = fineract_default ] || out=out/$db
   echo "== tenant database $db"
-  $S --engine mariadb --container poc-mariadb --database "$db" --out "$out/before" > /dev/null
+  $S --engine "$SOURCE_ENGINE" --container "$SOURCE_CONTAINER" --database "$db" --out "$out/before" > /dev/null
   if DB=$db ./scripts/copy_with_seatunnel.sh | sed 's/^/   /' \
      && $S --engine postgres --container poc-postgres --database "$db" --out "$out/after" > /dev/null \
      && python3 -I scripts/compare.py "$out/before" "$out/after" --report "$out/reconciliation.md" | sed 's/^/   /'; then
@@ -55,7 +55,7 @@ for db in $databases; do
 done
 
 echo "== tenant store"
-$S --engine mariadb --container poc-mariadb --database fineract_tenants --tenant-tables --out out/before-tenants > /dev/null
+$S --engine "$SOURCE_ENGINE" --container "$SOURCE_CONTAINER" --database fineract_tenants --tenant-tables --out out/before-tenants > /dev/null
 $S --engine postgres --container poc-postgres --database fineract_tenants --tenant-tables --out out/after-tenants > /dev/null
 python3 -I scripts/compare.py out/before-tenants out/after-tenants --report out/reconciliation-tenants.md | sed 's/^/   /' \
   || failed+=(tenant-store)

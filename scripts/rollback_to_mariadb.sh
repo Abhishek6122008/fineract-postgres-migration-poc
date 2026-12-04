@@ -25,6 +25,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/lib.sh
+[ "$SOURCE_ENGINE" = mariadb ] || { echo "The rollback copies back into MariaDB only (not tested for MySQL)." >&2; exit 1; }
 TARGET=${1:-${DB}_rollback}
 RB=$OUT/rollback; mkdir -p "$RB"
 mt() { docker exec -i -e MYSQL_PWD="$MARIADB_ROOT_PASSWORD" poc-mariadb mariadb -uroot -N -B "$@"; }

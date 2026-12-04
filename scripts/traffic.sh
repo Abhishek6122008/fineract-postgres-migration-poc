@@ -18,11 +18,13 @@
 #
 # Phase 3b: keep Fineract on MariaDB busy during a CDC sync (inserts, updates, deletes through the API),
 # until out/traffic.stop exists. Usage: scripts/traffic.sh > out/traffic.log &   then: touch out/traffic.stop
+# TRAFFIC_ARGS passes seed-specific ids to write_test.py, e.g. "--savings 85 --datatable m_loan_6LM41".
 cd "$(dirname "$0")/.."
+. scripts/lib.sh
 rm -f out/traffic.stop
 runs=0; failed=0
 until [ -e out/traffic.stop ]; do
-  if python3 -I scripts/write_test.py --engine mariadb --target https://localhost:8443 --no-ddl > out/traffic-last.log 2>&1; then
+  if python3 -I scripts/write_test.py --engine "$SOURCE_ENGINE" --target "$SOURCE_API" --no-ddl ${TRAFFIC_ARGS:-} > out/traffic-last.log 2>&1; then
     runs=$((runs + 1))
   else
     failed=$((failed + 1)); cp out/traffic-last.log "out/traffic-failed-$failed.log"

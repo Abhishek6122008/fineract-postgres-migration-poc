@@ -34,7 +34,7 @@ if [ -n "$(cdc_running_job)" ]; then
 fi
 
 t=$(date +%s); step "1. CDC account and heartbeat on MariaDB"
-docker exec -i -e MYSQL_PWD="$MARIADB_ROOT_PASSWORD" poc-mariadb mariadb -uroot <<SQL
+docker exec -i -e MYSQL_PWD="$MARIADB_ROOT_PASSWORD" "$SOURCE_CONTAINER" "$SOURCE_CLIENT" -uroot <<SQL
 CREATE DATABASE IF NOT EXISTS cdc_heartbeat;
 CREATE TABLE IF NOT EXISTS cdc_heartbeat.cdc_marker (
   id INT PRIMARY KEY, value VARCHAR(64) NOT NULL, written_at DATETIME(6) NOT NULL);
@@ -52,6 +52,7 @@ prepare_target
 pg -c 'DROP TABLE IF EXISTS cdc_marker'
 took "$t"
 
+boolean_cast_on   # MySQL source; removed at cutover
 t=$(date +%s); step "3. generate the CDC job"
 python3 -I scripts/gen_seatunnel_cdc_job.py --database "$DB" --out "$OUT/cdc-sync.conf" --out-dir "$OUT" \
   --job-name "$CDC_JOB_NAME" --server-ids "$CDC_SERVER_IDS" > "$OUT/cdc-job.txt"

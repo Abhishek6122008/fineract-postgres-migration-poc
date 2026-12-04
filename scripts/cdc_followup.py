@@ -47,7 +47,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "scripts"))
-from snapshot import load_env  # noqa: E402
+from snapshot import SOURCE_CLIENT, SOURCE_CONTAINER, SOURCE_PORT, load_env  # noqa: E402
 
 MARGIN_SECONDS = 300
 UPSERT = {"m_command": ("id", ["created_at", "updated_at", "executed_at", "approved_at", "rejected_at"])}
@@ -55,8 +55,8 @@ PARTITION = {"m_trial_balance": "created_date", "BATCH_JOB_EXECUTION_PARAMS": "J
 
 
 def maria(env, db, sql):
-    r = subprocess.run(["docker", "exec", "-i", "-e", f"MYSQL_PWD={env['MARIADB_ROOT_PASSWORD']}", "poc-mariadb",
-                        "mariadb", "-uroot", "-N", "-B", db], input=sql, capture_output=True, text=True)
+    r = subprocess.run(["docker", "exec", "-i", "-e", f"MYSQL_PWD={env['MARIADB_ROOT_PASSWORD']}", SOURCE_CONTAINER,
+                        SOURCE_CLIENT, "-uroot", "-N", "-B", db], input=sql, capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f"FAILED: {r.stderr.strip()}")
     return r.stdout.strip()

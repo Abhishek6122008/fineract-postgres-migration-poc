@@ -28,13 +28,21 @@ mkdir -p "$OUT"
 # psql as the superuser (needed for session_replication_role and for dropping leftovers), and as Fineract's account.
 pg() { docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" -e PGOPTIONS="-c client_min_messages=warning" poc-postgres psql -U postgres -d "$DB" -X -q -v ON_ERROR_STOP=1 "$@"; }
 pg_app() { docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" -e PGOPTIONS="-c client_min_messages=warning" poc-postgres psql -U fineract -d "$DB" -X -q -v ON_ERROR_STOP=1 "$@"; }
-maria() { docker exec -i -e MYSQL_PWD="$MARIADB_ROOT_PASSWORD" poc-mariadb mariadb -uroot -N -B "$DB" "$@"; }
+# The source: MariaDB (default) or MySQL (SOURCE_ENGINE=mysql, docker compose --profile mysql). Same SQL for both.
+SOURCE_ENGINE=${SOURCE_ENGINE:-mariadb}
+case "$SOURCE_ENGINE" in
+  mariadb) SOURCE_CONTAINER=poc-mariadb SOURCE_CLIENT=mariadb SOURCE_FINERACT=poc-fineract-mariadb SOURCE_API=https://localhost:8443 ;;
+  mysql)   SOURCE_CONTAINER=poc-mysql   SOURCE_CLIENT=mysql   SOURCE_FINERACT=poc-fineract-mysql   SOURCE_API=https://localhost:8447 ;;
+  *) echo "SOURCE_ENGINE must be mariadb or mysql" >&2; exit 1 ;;
+esac
+export SOURCE_ENGINE SOURCE_CONTAINER SOURCE_CLIENT SOURCE_FINERACT SOURCE_API
+maria() { docker exec -i -e MYSQL_PWD="$MARIADB_ROOT_PASSWORD" "$SOURCE_CONTAINER" "$SOURCE_CLIENT" -uroot -N -B "$DB" "$@"; }
 step() { printf '%-46s' "$1"; }
 took() { echo "$(( $(date +%s) - $1 ))s"; }
 
 fineract_on_mariadb_stopped() {
-  if docker ps --format '{{.Names}}' | grep -q '^poc-fineract-mariadb$'; then
-    echo "Fineract is still running on MariaDB: stop it first (docker compose stop fineract-mariadb)." >&2
+  if docker ps --format '{{.Names}}' | grep -q "^$SOURCE_FINERACT\$"; then
+    echo "Fineract is still running on $SOURCE_ENGINE: stop it first (docker compose stop ${SOURCE_FINERACT#poc-})." >&2
     exit 1
   fi
   # Any other session on the Fineract databases (another Fineract node, a batch worker, a report tool) could
@@ -49,6 +57,10 @@ fineract_on_mariadb_stopped() {
     exit 1
   fi
 }
+
+# MySQL source: a cast that lets SeaTunnel's smallint values into boolean columns while copying (see the SQL).
+boolean_cast_on()  { [ "$SOURCE_ENGINE" != mysql ] || pg < sql/mysql_boolean_cast.sql; }
+boolean_cast_off() { pg < sql/mysql_boolean_cast_drop.sql; }
 
 # The seeded reports' PostgreSQL SQL (scripts/save_report_sql.sh). What it replaces is saved first, each UPDATE
 # stops the script if its report isn't on the copy, and reports that keep the source's SQL (written by users,

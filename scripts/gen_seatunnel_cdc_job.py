@@ -37,6 +37,11 @@ until it arrives on PostgreSQL, to know the sync has caught up.
 import argparse
 import subprocess
 from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from snapshot import SOURCE_CLIENT, SOURCE_CONTAINER, SOURCE_PORT  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SKIP = {"databasechangelog", "databasechangeloglock",
@@ -88,8 +93,8 @@ def main():
     e = env()
 
     def maria(sql):
-        out = subprocess.run(["docker", "exec", "-i", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", "poc-mariadb",
-                              "mariadb", "-uroot", "-N", "-B", a.database], input=sql, capture_output=True, text=True,
+        out = subprocess.run(["docker", "exec", "-i", "-e", f"MYSQL_PWD={e['MARIADB_ROOT_PASSWORD']}", SOURCE_CONTAINER,
+                              SOURCE_CLIENT, "-uroot", "-N", "-B", a.database], input=sql, capture_output=True, text=True,
                              check=True).stdout
         return [line.split("\t") for line in out.splitlines() if line]
 
@@ -157,7 +162,7 @@ source {{
   MySQL-CDC {{
     plugin_output = "mariadb"
     # Same driver as the batch copy: SeaTunnel's MySQL connectors need MySQL Connector/J.
-    base-url = "jdbc:mysql://localhost:3306/{a.database}"
+    base-url = "jdbc:mysql://localhost:{SOURCE_PORT}/{a.database}"
     username = "seatunnel_cdc"
     password = "{e['MARIADB_CDC_PASSWORD']}"
     database-names = ["{a.database}", "cdc_heartbeat"]

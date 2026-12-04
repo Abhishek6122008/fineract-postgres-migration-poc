@@ -126,5 +126,5 @@ t=$(date +%s); step "6. reset sequences"; reset_sequences; took "$t"
 t=$(date +%s); step "7. restore PostgreSQL report SQL"; restore_report_sql; took "$t"
 t=$(date +%s); step "8. copy the tenant store settings"; python3 -I scripts/copy_tenant_store.py > out/tenant-store.log; took "$t"
 grep -v '^copied' out/tenant-store.log | sed 's/^/     /' || true
-t=$(date +%s); step "9. remove the heartbeat table"; pg -c 'DROP TABLE IF EXISTS cdc_marker'; took "$t"
+t=$(date +%s); step "9. remove the heartbeat table"; pg -c 'DROP TABLE IF EXISTS cdc_marker'; boolean_cast_off; took "$t"
 echo "total: $(took "$all")   next: snapshot both sides, compare.py --report, then sql/quiet_target.sql"

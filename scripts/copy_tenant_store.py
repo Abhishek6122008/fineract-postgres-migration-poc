@@ -46,7 +46,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True  # no __pycache__ in the repo
 sys.path.insert(0, str(ROOT / "scripts"))
-from snapshot import load_env  # noqa: E402
+from snapshot import SOURCE_CLIENT, SOURCE_CONTAINER, SOURCE_PORT, load_env  # noqa: E402
 
 TENANT_COLS = ["name", "timezone_id", "country_id", "joined_date", "created_date", "lastmodified_date"]
 POOL_COLS = ["auto_update", "pool_initial_size", "pool_validation_interval", "pool_remove_abandoned",
@@ -68,8 +68,8 @@ def run(cmd, sql):
 
 def maria_rows(env, sql_select_json):
     """Rows as dicts: the query must return one JSON_OBJECT per row (JSON keeps NULLs and escapes)."""
-    out = run(["docker", "exec", "-i", "-e", f"MYSQL_PWD={env['MARIADB_ROOT_PASSWORD']}", "poc-mariadb",
-               "mariadb", "-uroot", "-N", "-B", "-r", "fineract_tenants"], sql_select_json)
+    out = run(["docker", "exec", "-i", "-e", f"MYSQL_PWD={env['MARIADB_ROOT_PASSWORD']}", SOURCE_CONTAINER,
+               SOURCE_CLIENT, "-uroot", "-N", "-B", "-r", "fineract_tenants"], sql_select_json)
     return [json.loads(line) for line in out.splitlines() if line.strip()]
 
 
@@ -166,7 +166,7 @@ def main():
         if r["report_id"] != r["oltp_id"]:
             by_hand["report connection"] = f"separate connection row {r['report_id']} on MariaDB"
         if by_hand:
-            print(f"SET BY HAND for tenant {r['identifier']} (MariaDB values, may not suit PostgreSQL): {by_hand}")
+            print(f"SET BY HAND for tenant {r['identifier']} (source values, may not suit PostgreSQL): {by_hand}")
     extra = sorted(on_pg - {r["identifier"] for r in src})
     if extra:
         print(f"NOTE: the PostgreSQL tenant store has tenants that MariaDB doesn't: {extra}")

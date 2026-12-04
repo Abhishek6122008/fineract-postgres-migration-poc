@@ -1,0 +1,111 @@
+== MySQL source, offline copy 05:24:37
+1. tenant store rows for new tenants          
+== tenant database fineract_default
+   1. empty the target, create user datatables   2s
+   2. generate the SeaTunnel job                 0s
+   3. copy with SeaTunnel                        FAILED, see out/seatunnel-copy.log
+== tenant store
+   OK   row counts per table: 4 compared, 0 differences
+   OK   sum of every decimal column: 0 compared, 0 differences
+   OK   every date/time column (count, sum in UTC): 5 compared, 0 differences
+   OK   every TIME column (count, sum): 0 compared, 0 differences
+   OK   every other column (count, sum or checksum by id): 38 compared, 0 differences
+   OK   tenants (name, time zone, country, joined): 1 compared, 0 differences
+   OK   tenant connection pool settings: 1 compared, 0 differences
+   OK   OIDC settings per tenant: 0 compared, 0 differences
+   RESULT: everything matches
+   wrote out/reconciliation-tenants.md
+FAILED: fineract_default
+exit 1 in 41s
+== MySQL source, offline copy, retry 05:26:28
+1. tenant store rows for new tenants          
+== tenant database fineract_default
+   1. empty the target, create user datatables   1s
+   2. generate the SeaTunnel job                 1s
+   3. copy with SeaTunnel                        12s
+        Total Read Count          :               25342
+        Total Write Count         :               25342
+        Total Failed Count        :                   0
+   4. reset sequences                            0s
+   5. restore PostgreSQL report SQL              0s
+   6. copy the tenant store settings             0s
+        SET BY HAND for tenant default (MariaDB values, may not suit PostgreSQL): {'schema_connection_parameters': "serverTimezone=UTC&useLegacyDatetimeCode=false&sessionVariables=time_zone='-00:00'"}
+   total: 15s   next: snapshot both sides, compare.py --report, then sql/quiet_target.sql
+   OK   row counts per table: 282 compared, 0 differences
+   OK   sum of every decimal column: 373 compared, 0 differences
+   OK   every date/time column (count, sum in UTC): 485 compared, 0 differences
+   OK   every TIME column (count, sum): 1 compared, 0 differences
+   OK   every other column (count, sum or checksum by id): 2118 compared, 0 differences
+   OK   trial balance per GL account: 333 compared, 0 differences
+   OK   loan balances: 140 compared, 0 differences
+   OK   savings balances: 153 compared, 0 differences
+   RESULT: everything matches
+   wrote out/reconciliation.md
+== tenant store
+   OK   row counts per table: 4 compared, 0 differences
+   OK   sum of every decimal column: 0 compared, 0 differences
+   OK   every date/time column (count, sum in UTC): 5 compared, 0 differences
+   OK   every TIME column (count, sum): 0 compared, 0 differences
+   OK   every other column (count, sum or checksum by id): 38 compared, 0 differences
+   OK   tenants (name, time zone, country, joined): 1 compared, 0 differences
+   OK   tenant connection pool settings: 1 compared, 0 differences
+   OK   OIDC settings per tenant: 0 compared, 0 differences
+   RESULT: everything matches
+   wrote out/reconciliation-tenants.md
+every tenant copied and reconciled: fineract_default
+exit 0 in 21s
+== MySQL source, API comparison 05:26:57
+ Container poc-fineract-postgres  Started
+1132 API calls on each side
+  reference data        85 calls: 74 same, 9 same, list order differs, 1 values differ, 1 same error on both
+  lists                  8 calls: 7 same, 1 values differ
+  clients              604 calls: 602 same, 2 same, list order differs
+  groups/centers        42 calls: 42 same
+  loans                140 calls: 127 same, 13 same, list order differs
+  savings/deposits     153 calls: 153 same
+  shares                11 calls: 11 same
+  datatables             2 calls: 2 same
+  reports               87 calls: 35 same apart from report: lower-case column names, database type names, row order, 30 status differs, 15 same error on both, 3 same, 4 values differ
+  differs: datatables
+  differs: loans
+details: out/api-compare-mysql/details.json
+RESULT: 36 calls answer differently
+== MySQL source, CDC 05:31:05
+1. CDC account and heartbeat on MariaDB       0s
+2. empty the target, create user datatables   2s
+3. generate the CDC job                       0s
+     wrote out/cdc-sync.conf: 276 synced (2 with a declared key: ['m_deposit_product_interest_rate_chart', 'm_template_m_templatemappers']), copied at cutover: ['BATCH_JOB_EXECUTION_PARAMS', 'c_external_service_properties', 'm_trial_balance'], must stay empty: ['m_creditreport', 'oauth_access_token', 'oauth_refresh_token']
+4. start the SeaTunnel engine                 0s
+5. submit the CDC job                         11s
+6. copy the tables the sync can't follow      10s
+job 1181022343443513345 running; status: curl -s localhost:8080/running-jobs   engine log: tools/apache-seatunnel-3.1.0/logs/
+-- pause and resume
+job 1181022343443513345: SAVEPOINT_DONE
+job 1181022343443513345 running
+05:35:29 runs=242 failed=0
+-- window 05:35:39
+ Container poc-fineract-mysql  Stopped
+1. no schema change since the start           0s
+2. wait until PostgreSQL has caught up        3s
+3. stop the sync with a savepoint             2s
+     job 1181022343443513345: SAVEPOINT_DONE
+4. copy what changed in the other tables      10s
+     Total Read Count          :                  22
+     Total Write Count         :                  22
+5. large-object tables are still empty        0s
+6. reset sequences                            1s
+7. restore PostgreSQL report SQL              0s
+8. copy the tenant store settings             0s
+9. remove the heartbeat table                 0s
+total: 16s   next: snapshot both sides, compare.py --report, then sql/quiet_target.sql
+OK   row counts per table: 282 compared, 0 differences
+OK   sum of every decimal column: 373 compared, 0 differences
+OK   every date/time column (count, sum in UTC): 485 compared, 0 differences
+OK   every TIME column (count, sum): 1 compared, 0 differences
+OK   every other column (count, sum or checksum by id): 2118 compared, 0 differences
+OK   trial balance per GL account: 333 compared, 0 differences
+OK   loan balances: 385 compared, 0 differences
+OK   savings balances: 153 compared, 0 differences
+RESULT: everything matches
+wrote out/reconciliation-cdc.md
+casts left: 0
