@@ -7,11 +7,27 @@ reconciliation report. Most of this README uses MariaDB; "MySQL as the source" n
 
 Discussion: the dev@fineract.apache.org thread "[Discuss] FSIP-9: Standardize on PostgreSQL (Next steps) zero downtime migrations".
 
+## At a glance
+
+- **What**: scripts and notes for moving a Fineract database from MariaDB or MySQL to PostgreSQL on the same
+  release with Apache SeaTunnel: an offline copy in a maintenance window, or a CDC sync so the window only covers
+  the last changes; a reconciliation report to keep; rollback before and after go-live.
+- **Tested**: Fineract 1.16.1 to PostgreSQL 18.3 on Docker Compose, from MariaDB 12.2 and MySQL 8.4, seeded with
+  Fineract's integration tests (small databases, a few tens of MB), with two tenants. Every reconciliation matched.
+- **Numbers from the last full run**: offline copy of 84,662 rows in 13 s (16 s for the whole script); with CDC and
+  live traffic, 42 s from stopping Fineract to a ready PostgreSQL for two tenants (plus the reconciliation and
+  Fineract's 1–2 min start-up); rollback after go-live in 102 s.
+- **Not tested**: large databases, managed databases (RDS and the like), MariaDB GTIDs, other Fineract releases.
+- **Where to look**: the phases below are the steps, with MariaDB as the source; "MySQL as the source" gives the
+  differences. The "What we had to handle" lists (phases 3 and 3b) are the problems and their fixes. "Full
+  rehearsal" is the last end-to-end run. `results/` holds the reconciliation reports and logs. Fineract report
+  bugs found on the way are in phase 4.
+
 ## Scope
 
-- In scope: a planned migration from MariaDB to PostgreSQL on the same Fineract release, with a reconciliation report:
-  an offline copy in a maintenance window, and a CDC sync that keeps PostgreSQL up to date while Fineract still runs
-  on MariaDB, so that for large databases the window only has to cover the last changes (phase 3b).
+- In scope: a planned migration from MariaDB or MySQL to PostgreSQL on the same Fineract release, with a reconciliation
+  report: an offline copy in a maintenance window, and a CDC sync that keeps PostgreSQL up to date while Fineract still
+  runs on the source, so that for large databases the window only has to cover the last changes (phase 3b).
 - Not supported: zero-downtime migration (writing to both databases, or a parallel run with a switch-over, as a
   bank open 24x365 would need), and upgrading Fineract in the same window.
 - Every tenant: each script works on one tenant database (`DB=<database>`, default `fineract_default`;
@@ -592,6 +608,9 @@ ports 3307 and 8447. Seeded with the same integration tests as MariaDB (372 test
 `BACKEND_PORT=8447` before the Gradle command in phase 1).
 
 ```sh
+# Fineract on MySQL needs MySQL Connector/J too (GPL, so not in this repository):
+curl -o downloads/mysql-connector-j-9.7.0.jar \
+  https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/9.7.0/mysql-connector-j-9.7.0.jar
 export SOURCE_ENGINE=mysql
 docker compose --profile mysql up -d mysql fineract-mysql
 ./scripts/copy_all_tenants.sh                                    # offline copy, reconciled
