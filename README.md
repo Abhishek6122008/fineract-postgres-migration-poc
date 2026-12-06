@@ -17,7 +17,9 @@ Discussion: the dev@fineract.apache.org thread "[Discuss] FSIP-9: Standardize on
 - **Numbers from the last full run**: offline copy of 84,662 rows in 13 s (16 s for the whole script); with CDC and
   live traffic, 42 s from stopping Fineract to a ready PostgreSQL for two tenants (plus the reconciliation and
   Fineract's 1–2 min start-up); rollback after go-live in 102 s.
-- **Not tested**: large databases, managed databases (RDS and the like), MariaDB GTIDs, other Fineract releases.
+- **Next release**: the whole MariaDB flow also passes on Fineract's develop branch (1.17.0-SNAPSHOT), see
+  "Fineract's next release (develop)" at the end.
+- **Not tested**: large databases, managed databases (RDS and the like), MariaDB GTIDs.
 - **Where to look**: the phases below are the steps, with MariaDB as the source; "MySQL as the source" gives the
   differences. The "What we had to handle" lists (phases 3 and 3b) are the problems and their fixes. "Full
   rehearsal" is the last end-to-end run. `results/` holds the reconciliation reports and logs. Fineract report
@@ -640,3 +642,38 @@ What is different from MariaDB:
    nine SMS-type reports (`ONLY_FULL_GROUP_BY`, a missing `m_loan_paid_in_advance` view, a syntax error).
 5. **Not done for MySQL**: the rollback after go-live and the edited-report check build on a stock MariaDB install;
    they stop with a message when `SOURCE_ENGINE=mysql`.
+
+## Fineract's next release (develop, 2026-12-06)
+
+To check the scripts don't depend on 1.16.1, the whole MariaDB flow ran again on Fineract's develop branch:
+the official image `apache/fineract:develop` (1.17.0-SNAPSHOT, built 2026-12-04), through
+`docker-compose.develop.yml`, which runs every Fineract service on that image instead of the release jar:
+
+```sh
+export COMPOSE_FILE=docker-compose.yml:docker-compose.develop.yml   # FINERACT_DEVELOP_TAG picks another image tag
+```
+
+This is the path an installation would take: the 1.16.1 MariaDB data (two tenants) was upgraded by develop's own
+Liquibase (2,051 to 2,161 changesets), then moved to a PostgreSQL schema built by the same image (2,177
+changesets, 284 tables). The scripts needed no change for develop's schema.
+
+| Step | Result |
+|---|---|
+| Offline copy of both tenants | 97,146 and 84,781 rows; everything matches, the tenant store too |
+| Fineract on the copy (`compare_api.py`, 7,530 calls) | all client, group, loan, savings, share and datatable data the same; no report fails on PostgreSQL any more (FINERACT-2976) |
+| Write and job tests on a clone | pass (develop moved to Spring Batch 6; its ids continue from the copied ones) |
+| CDC for both tenants with traffic and jobs on, the engine killed (`kill -9`) and resumed | both cutovers reconcile |
+| Go-live, new work on PostgreSQL, rollback to MariaDB | everything matches |
+
+Found on the way:
+
+- `find_edited_reports.sh` compared develop's reports with a 1.16.1 stock install and flagged the three that
+  FINERACT-2976 fixed. It now checks the stock install is on the same release (same Liquibase changesets) and
+  builds it again if not.
+- Develop's new `transaction_time` columns (savings and account transfers) are `TIME(6)` on PostgreSQL but plain
+  `TIME` on MariaDB, where Liquibase drops the precision: MariaDB keeps whole seconds. The copy carries what
+  MariaDB holds (tested with values set to the microsecond); Fineract only fills the column when an API call
+  passes `transactionTime`.
+- With the reports now running on PostgreSQL, more of them return different results; they are added to
+  FINERACT-3378 (Active Loans - Summary counts every loan as in arrears, TxnRunningBalances has no Amount column,
+  four reports return dates as timestamps).
