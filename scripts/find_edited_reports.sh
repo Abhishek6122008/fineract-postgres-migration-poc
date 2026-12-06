@@ -25,7 +25,17 @@ cd "$(dirname "$0")/.."
 . scripts/lib.sh
 [ "$SOURCE_ENGINE" = mariadb ] || { echo "The stock install is built on MariaDB only (not scripted for MySQL)." >&2; exit 1; }
 STOCK=fineract_stock
+# The stock install must be the same release as the source: compare the Liquibase changesets both have run.
+changesets() { maria -e "SELECT COUNT(*), COALESCE(MAX(ID), '') FROM \`$1\`.DATABASECHANGELOG" 2>/dev/null; }
+if [ -n "$(maria -e "SHOW DATABASES LIKE '$STOCK'")" ] && [ "$(changesets "$STOCK")" != "$(changesets "$DB")" ]; then
+  echo "$STOCK is another release than $DB ($(changesets "$STOCK" | cut -f1) against $(changesets "$DB" | cut -f1) changesets): building it again"
+  maria -e "DROP DATABASE \`$STOCK\`"
+fi
 [ -n "$(maria -e "SHOW DATABASES LIKE '$STOCK'")" ] || { step "stock MariaDB install ($STOCK)"; fresh_mariadb_schema "$STOCK"; echo done; }
+if [ "$(changesets "$STOCK")" != "$(changesets "$DB")" ]; then
+  echo "FAILED: the stock install still differs from $DB ($(changesets "$STOCK" | cut -f1) against $(changesets "$DB" | cut -f1) changesets): run it with the Fineract release $DB is on." >&2
+  exit 1
+fi
 
 maria -e "
 SELECT CONCAT('report ', s.id, ' ', s.report_name) FROM stretchy_report s
